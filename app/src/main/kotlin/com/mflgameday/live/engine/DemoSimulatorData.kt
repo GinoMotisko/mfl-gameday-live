@@ -421,6 +421,25 @@ object DemoSimulatorData {
       )
     )
 
+    val activeBreakdowns = if (!godwinTdScored) {
+      breakdowns
+    } else {
+      breakdowns + mapOf(
+        "P01" to listOf(
+          ScoringBreakdownLine("Passing Yards", "362", 14.48),
+          ScoringBreakdownLine("Passing TDs", "3", 12.00),
+          ScoringBreakdownLine("Rushing Yards", "20", 2.00),
+          ScoringBreakdownLine("2-Pt Passing Conversions", "1", 2.00),
+          ScoringBreakdownLine("Fumbles Lost", "1", -2.00)
+        ),
+        "P02" to listOf(
+          ScoringBreakdownLine("Receptions", "7", 7.00),
+          ScoringBreakdownLine("Receiving Yards", "182", 18.20),
+          ScoringBreakdownLine("Receiving TDs", "2", 12.00)
+        )
+      )
+    }
+
     val stdSnap = BestBallAndPaceCalculator.buildLeagueSnapshot(
       config = standardLeagueConfig,
       week = 11,
@@ -428,7 +447,7 @@ object DemoSimulatorData {
       rawMatchups = stdMatchups,
       playersDb = playersDb,
       projections = emptyMap(),
-      breakdowns = breakdowns,
+      breakdowns = activeBreakdowns,
       previousSnapshot = null,
       nowMillis = nowMillis
     )
@@ -440,7 +459,7 @@ object DemoSimulatorData {
       rawMatchups = bbMatchups,
       playersDb = playersDb,
       projections = emptyMap(),
-      breakdowns = breakdowns,
+      breakdowns = activeBreakdowns,
       previousSnapshot = null,
       nowMillis = nowMillis
     )

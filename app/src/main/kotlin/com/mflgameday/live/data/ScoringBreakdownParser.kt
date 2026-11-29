@@ -2,14 +2,20 @@ package com.mflgameday.live.data
 
 import com.mflgameday.live.model.ScoringBreakdownLine
 
+data class ParsedPlayerSummaryBreakdown(
+  val lines: List<ScoringBreakdownLine>,
+  val displayedScore: Double? = null
+)
+
 /**
  * Parses MyFantasyLeague's `live_scoring_summary` HTML page to extract per-player
- * scoring category breakdowns (e.g., `•4.00 pts for 1 Passing TDs •7.95 pts for 159 Passing Yards`),
- * faithfully reflecting every custom rule in the user's league.
+ * scoring category breakdowns (e.g., `•4.00 pts for 1 Passing TDs •7.95 pts for 159 Passing Yards`)
+ * as well as the displayed official player total inside the anchor tag, faithfully reflecting
+ * every custom rule in the user's league.
  */
 object ScoringBreakdownParser {
   private val cellRegex = Regex(
-    """id="points_([^"]+)"[^>]*>\s*<a\b[^>]*?\btitle=(['"])(.*?)\2""",
+    """id="points_([^"]+)"[^>]*>\s*<a\b[^>]*?\btitle=(['"])(.*?)\2(?:[^>]*>([^<]*)<)?""",
     setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
   )
 
@@ -28,18 +34,25 @@ object ScoringBreakdownParser {
     "nbsp" to " "
   )
 
-  fun parse(html: String): Map<String, List<ScoringBreakdownLine>> {
+  fun parse(html: String): Map<String, List<ScoringBreakdownLine>> =
+    parseWithScores(html).mapValues { it.value.lines }
+
+  fun parseWithScores(html: String): Map<String, ParsedPlayerSummaryBreakdown> {
     if (html.isBlank()) return emptyMap()
-    val result = LinkedHashMap<String, List<ScoringBreakdownLine>>()
+    val result = LinkedHashMap<String, ParsedPlayerSummaryBreakdown>()
     for (match in cellRegex.findAll(html)) {
       val playerId = match.groupValues[1].trim()
       if (playerId.isEmpty() || result.containsKey(playerId)) continue
       val decodedTitle = decodeHtmlEntities(match.groupValues[3])
+      val displayedScore = decodeHtmlEntities(match.groupValues[4]).trim().toDoubleOrNull()
       val lines = decodedTitle
         .split('•')
         .mapNotNull { parseLine(it) }
       if (lines.isNotEmpty()) {
-        result[playerId] = lines
+        result[playerId] = ParsedPlayerSummaryBreakdown(
+          lines = lines,
+          displayedScore = displayedScore
+        )
       }
     }
     return result

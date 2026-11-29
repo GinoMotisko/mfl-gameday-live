@@ -1772,10 +1772,13 @@ private fun PlayerScoringDetailsCard(
             verticalAlignment = Alignment.CenterVertically
           ) {
             Text(
-              text = if (precision == 0 && audit.hasRoundingOrBonusDelta) {
-                "${audit.items.size} lines · Raw ${"%.2f".format(audit.rawSum)} → Rounded"
-              } else {
-                "${audit.items.size} stat lines aggregated"
+              text = when {
+                audit.isWholePointRounding ->
+                  "${audit.items.size} lines · Raw ${"%.2f".format(audit.rawSum)} → Rounded"
+                audit.hasRoundingOrBonusDelta ->
+                  "${audit.items.size} lines · Raw ${"%.2f".format(audit.rawSum)} → Official"
+                else ->
+                  "${audit.items.size} stat lines aggregated"
               },
               fontSize = 9.5.sp,
               color = ext.subtleText,
@@ -1784,7 +1787,7 @@ private fun PlayerScoringDetailsCard(
               overflow = TextOverflow.Ellipsis
             )
             Text(
-              text = if (audit.hasRoundingOrBonusDelta && precision > 0) {
+              text = if (audit.hasRoundingOrBonusDelta && !audit.isWholePointRounding) {
                 "${"%.2f".format(audit.rawSum)} → ${fmt.format(audit.officialScore)}"
               } else {
                 "= ${fmt.format(audit.officialScore)}"

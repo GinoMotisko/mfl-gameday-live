@@ -1490,14 +1490,16 @@ class GameDayCoordinator(
     if (currentState.settings.operatingMode == OperatingMode.MFL_AND_NFL_LIVE && currentState.leagues.isNotEmpty()) {
       val cookie = storage.loadMflUserCookie()
       val updatedSnapshots = currentState.leagueSnapshots.toMutableMap()
+      val syncedLeagueMetaById = HashMap<String, LeagueConfig>()
 
-      for (leagueCfg in currentState.leagues) {
+      for (rawLeagueCfg in currentState.leagues) {
         if (!canEmitForCycle(cycleGen)) return
+        var leagueCfg = rawLeagueCfg
         val apiKey = storage.loadLeagueApiKey(leagueCfg.leagueId)
         try {
           // Cache franchise metadata & weekly projections once per session (or on force reload)
           var franchisesMap = cachedFranchisesByLeague[leagueCfg.leagueId]
-          if (franchisesMap == null || forceScheduleReload) {
+          if (franchisesMap == null || forceScheduleReload || (leagueCfg.isBestBall && leagueCfg.positionLimits.isEmpty())) {
             val meta = mflClient.fetchLeagueMetadata(
               leagueId = leagueCfg.leagueId,
               year = leagueCfg.year,
@@ -1507,6 +1509,20 @@ class GameDayCoordinator(
             )
             franchisesMap = meta.franchises.associateBy { it.id }
             cachedFranchisesByLeague[leagueCfg.leagueId] = franchisesMap
+            if (
+              leagueCfg.isBestBall != meta.isBestBall ||
+              leagueCfg.precision != meta.precision ||
+              leagueCfg.starterCount != meta.starterCount ||
+              (meta.positionLimits.isNotEmpty() && leagueCfg.positionLimits != meta.positionLimits)
+            ) {
+              leagueCfg = leagueCfg.copy(
+                isBestBall = meta.isBestBall,
+                precision = meta.precision,
+                starterCount = meta.starterCount,
+                positionLimits = if (meta.positionLimits.isNotEmpty()) meta.positionLimits else leagueCfg.positionLimits
+              )
+              syncedLeagueMetaById[leagueCfg.leagueId] = leagueCfg
+            }
           }
 
           val projKey = "${leagueCfg.leagueId}_w$week"
@@ -1528,9 +1544,15 @@ class GameDayCoordinator(
           )
 
           val prevSnap = updatedSnapshots[leagueCfg.leagueId]
+          val hasActiveLiveSlate = _uiState.value.nflGames.any {
+            it.phase == GamePhase.LIVE || it.phase == GamePhase.HALFTIME
+          } || rawMatchups.any { m ->
+            m.franchises.any { f -> f.players.any { p -> p.gameSecondsRemaining in 1..3599 } }
+          }
           val needBreakdowns = forceScheduleReload ||
             prevSnap == null ||
             prevSnap.week != week ||
+            hasActiveLiveSlate ||
             leagueCfg.leagueId in pendingBreakdownRetryByLeague ||
             hasAnyScoreChanged(prevSnap, rawMatchups)
 
@@ -1552,6 +1574,12 @@ class GameDayCoordinator(
           if (!canEmitForCycle(cycleGen)) return
           GameDayTelemetry.recordMflPoll(success = true)
 
+          val effectiveMatchups = breakdownResult
+            ?.getOrNull()
+            ?.reconciledMatchups
+            ?.takeIf { it.isNotEmpty() }
+            ?: rawMatchups
+
           val prevSameWeekPlayers = prevSnap
             ?.takeIf { it.week == week }
             ?.matchups
@@ -1560,12 +1588,12 @@ class GameDayCoordinator(
             .orEmpty()
           val previousSameWeekBreakdowns = prevSameWeekPlayers.associate { it.playerId to it.breakdowns }
           val prevScoreByPlayer = prevSameWeekPlayers.associate { it.playerId to it.score }
-          val currentScoreByPlayer = rawMatchups
+          val currentScoreByPlayer = effectiveMatchups
             .flatMap { it.franchises }
             .flatMap { it.players }
             .associate { it.playerId to it.score }
 
-          val hasNonZeroScores = rawMatchups
+          val hasNonZeroScores = effectiveMatchups
             .flatMap { it.franchises }
             .any { side ->
               kotlin.math.abs(side.score) > 0.001 ||
@@ -1618,7 +1646,7 @@ class GameDayCoordinator(
             config = leagueCfg,
             week = week,
             franchisesMap = franchisesMap,
-            rawMatchups = rawMatchups,
+            rawMatchups = effectiveMatchups,
             playersDb = _uiState.value.playersDb,
             projections = projections,
             breakdowns = mergedBreakdowns,
@@ -1647,15 +1675,53 @@ class GameDayCoordinator(
       }
 
       if (!canEmitForCycle(cycleGen)) return
-      val exposures = BestBallAndPaceCalculator.buildCrossLeagueExposure(
-        snapshots = updatedSnapshots.values,
-        playersDb = _uiState.value.playersDb
-      )
-      _uiState.update {
-        it.copy(
-          leagueSnapshots = updatedSnapshots,
+      var didMergeLeagueMeta = false
+      _uiState.update { latest ->
+        var localChanged = false
+        val mergedLeagues = if (syncedLeagueMetaById.isNotEmpty()) {
+          latest.leagues.map { cfg ->
+            val meta = syncedLeagueMetaById[cfg.leagueId] ?: return@map cfg
+            val nextPosLimits = if (meta.positionLimits.isNotEmpty()) meta.positionLimits else cfg.positionLimits
+            if (
+              cfg.isBestBall != meta.isBestBall ||
+              cfg.precision != meta.precision ||
+              cfg.starterCount != meta.starterCount ||
+              cfg.positionLimits != nextPosLimits
+            ) {
+              localChanged = true
+              cfg.copy(
+                isBestBall = meta.isBestBall,
+                precision = meta.precision,
+                starterCount = meta.starterCount,
+                positionLimits = nextPosLimits
+              )
+            } else {
+              cfg
+            }
+          }
+        } else {
+          latest.leagues
+        }
+        didMergeLeagueMeta = localChanged
+        val activeIds = mergedLeagues.map { it.leagueId }.toSet()
+        val mergedSnapshots = LinkedHashMap<String, LeagueLiveSnapshot>(latest.leagueSnapshots)
+        for ((lid, snap) in updatedSnapshots) {
+          if (lid in activeIds) {
+            mergedSnapshots[lid] = snap
+          }
+        }
+        val exposures = BestBallAndPaceCalculator.buildCrossLeagueExposure(
+          snapshots = mergedSnapshots.values,
+          playersDb = latest.playersDb
+        )
+        latest.copy(
+          leagues = mergedLeagues,
+          leagueSnapshots = mergedSnapshots,
           crossLeagueExposures = exposures
         )
+      }
+      if (didMergeLeagueMeta && _uiState.value.settings.operatingMode != OperatingMode.DEMO_SIMULATOR) {
+        storage.saveLeagues(_uiState.value.leagues)
       }
     }
 

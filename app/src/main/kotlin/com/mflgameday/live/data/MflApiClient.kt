@@ -105,7 +105,8 @@ data class ConditionalScheduleResult(
 
 data class ScoringBreakdownFetchResult(
   val breakdowns: Map<String, List<ScoringBreakdownLine>>,
-  val hasIncompleteBenchHydration: Boolean = false
+  val hasIncompleteBenchHydration: Boolean = false,
+  val reconciledMatchups: List<RawMflMatchup> = emptyList()
 )
 
 /**
@@ -123,6 +124,7 @@ class MflApiClient(
   private var backoffUntilMs: Long = 0L
   private val ajaxRulesCache = ConcurrentHashMap<String, MflAjaxLeagueRules>()
   private val liveWeekStatsCache = ConcurrentHashMap<String, Pair<Long, MflLiveWeekStats>>()
+  private val lastValidLiveWeekStatsByFile = ConcurrentHashMap<String, MflLiveWeekStats>()
 
   companion object {
     private const val LIVE_WEEK_STATS_CACHE_TTL_MS = 12_000L
@@ -474,25 +476,47 @@ class MflApiClient(
     if (!mflUserIdCookie.isNullOrBlank()) {
       reqBuilder.header("Cookie", "MFL_USER_ID=$mflUserIdCookie")
     }
-    val summaryBreakdowns = throttledExecute(reqBuilder.build()) { _, html ->
-      ScoringBreakdownParser.parse(html)
+    val summaryParsed = throttledExecute(reqBuilder.build()) { _, html ->
+      ScoringBreakdownParser.parseWithScores(html)
     }
 
-    val missingPlayers = rawMatchups
+    val scoreTolerance = if (config.precision == 0) 0.55 else 0.05
+    val playersNeedingLiveStats = rawMatchups
       .flatMap { it.franchises }
       .flatMap { it.players }
       .filter { p ->
-        (kotlin.math.abs(p.score) > 0.001 || p.gameSecondsRemaining < 3600) &&
-          summaryBreakdowns[p.playerId].isNullOrEmpty()
+        val sumEntry = summaryParsed[p.playerId]
+        val sumPts = sumEntry?.displayedScore ?: sumEntry?.lines?.sumOf { it.points }
+        val activeOrScored = kotlin.math.abs(p.score) > 0.001 || p.gameSecondsRemaining < 3600 || sumEntry != null
+        when {
+          !activeOrScored -> false
+          sumEntry == null || sumEntry.lines.isEmpty() -> true
+          else -> sumPts != null && kotlin.math.abs(sumPts - p.score) > scoreTolerance
+        }
       }
       .distinctBy { it.playerId }
 
-    if (missingPlayers.isEmpty()) {
-      return ScoringBreakdownFetchResult(summaryBreakdowns, hasIncompleteBenchHydration = false)
+    if (playersNeedingLiveStats.isEmpty()) {
+      val summaryOnlyReconciled = MflLiveStatsBreakdownCalculator.reconcileLiveMatchups(
+        config = config,
+        rawMatchups = rawMatchups,
+        playersDb = playersDb,
+        summaryParsed = summaryParsed,
+        rules = null,
+        liveStats = null
+      )
+      return ScoringBreakdownFetchResult(
+        breakdowns = summaryOnlyReconciled.breakdowns,
+        hasIncompleteBenchHydration = false,
+        reconciledMatchups = summaryOnlyReconciled.matchups
+      )
     }
 
-    val combined = LinkedHashMap(summaryBreakdowns)
     var hydrationIncomplete = false
+    var activeRules: MflAjaxLeagueRules? = null
+    var liveStats: MflLiveWeekStats? = null
+    var usedCachedLiveStats = false
+    var resolvedStatsKey: String? = null
     try {
       val ajaxLsUrl = base.newBuilder()
         .addPathSegment(config.year.toString())
@@ -508,7 +532,7 @@ class MflApiClient(
       val now = System.currentTimeMillis()
       var rules = ajaxRulesCache[rulesKey]
       val needsRulesRefresh = rules == null || (
-        missingPlayers.any { it.playerId !in rules.players && it.playerId !in playersDb } &&
+        playersNeedingLiveStats.any { it.playerId !in rules.players && it.playerId !in playersDb } &&
           now - rules.fetchedAtMs > AJAX_RULES_MISSING_PLAYER_REFRESH_MS
         )
       if (needsRulesRefresh) {
@@ -527,9 +551,21 @@ class MflApiClient(
         }
       }
 
-      val activeRules = rules
+      activeRules = rules
       if (activeRules == null) {
-        return ScoringBreakdownFetchResult(summaryBreakdowns, hasIncompleteBenchHydration = true)
+        val fallbackReconciled = MflLiveStatsBreakdownCalculator.reconcileLiveMatchups(
+          config = config,
+          rawMatchups = rawMatchups,
+          playersDb = playersDb,
+          summaryParsed = summaryParsed,
+          rules = null,
+          liveStats = null
+        )
+        return ScoringBreakdownFetchResult(
+          breakdowns = fallbackReconciled.breakdowns,
+          hasIncompleteBenchHydration = true,
+          reconciledMatchups = fallbackReconciled.matchups
+        )
       }
       val statsBaseRaw = upgradeHttpToHttpsIfMfl(
         activeRules.xmlBaseUrl ?: "${config.baseUrl.trimEnd('/')}/fflnetdynamic${config.year}/"
@@ -541,10 +577,10 @@ class MflApiClient(
         "live_stats_$weekPadded.txt"
       }
       val statsKey = "${statsBaseRaw}_$statsFilename"
+      resolvedStatsKey = statsKey
       val cachedStats = liveWeekStatsCache[statsKey]
       val statsNow = System.currentTimeMillis()
-      val usedCachedLiveStats: Boolean
-      val liveStats = if (cachedStats != null && statsNow - cachedStats.first <= LIVE_WEEK_STATS_CACHE_TTL_MS) {
+      liveStats = if (cachedStats != null && statsNow - cachedStats.first <= LIVE_WEEK_STATS_CACHE_TTL_MS) {
         usedCachedLiveStats = true
         cachedStats.second
       } else {
@@ -562,30 +598,17 @@ class MflApiClient(
           val parsedStats = throttledExecute(statsReq) { _, statsTxt ->
             MflLiveStatsBreakdownCalculator.parseLiveWeekStats(statsTxt)
           }
-          liveWeekStatsCache[statsKey] = statsNow to parsedStats
-          parsedStats
+          val stabilizedStats = MflLiveStatsBreakdownCalculator.mergePreservingActiveGames(
+            previous = lastValidLiveWeekStatsByFile[statsKey],
+            fresh = parsedStats,
+            rules = activeRules
+          )
+          lastValidLiveWeekStatsByFile[statsKey] = stabilizedStats
+          liveWeekStatsCache[statsKey] = statsNow to stabilizedStats
+          stabilizedStats
         } else {
-          return ScoringBreakdownFetchResult(summaryBreakdowns, hasIncompleteBenchHydration = true)
-        }
-      }
-
-      val scoreTolerance = if (config.precision == 0) 0.55 else 0.05
-      for (missing in missingPlayers) {
-        val computed = MflLiveStatsBreakdownCalculator.computeBreakdownsForPlayer(
-          playerId = missing.playerId,
-          rawScore = missing,
-          fallbackPlayer = playersDb[missing.playerId],
-          rules = activeRules,
-          liveStats = liveStats
-        )
-        if (computed.isNotEmpty()) {
-          combined[missing.playerId] = computed
-        }
-        if (usedCachedLiveStats && kotlin.math.abs(missing.score) > 0.001) {
-          val computedSum = computed.sumOf { it.points }
-          if (computed.isEmpty() || kotlin.math.abs(computedSum - missing.score) > scoreTolerance) {
-            hydrationIncomplete = true
-          }
+          hydrationIncomplete = true
+          null
         }
       }
     } catch (ce: CancellationException) {
@@ -594,9 +617,25 @@ class MflApiClient(
       // Best-effort fallback: preserve partial `live_scoring_summary` breakdowns while marking retry needed.
       hydrationIncomplete = true
     }
+
+    val reconciled = MflLiveStatsBreakdownCalculator.reconcileLiveMatchups(
+      config = config,
+      rawMatchups = rawMatchups,
+      playersDb = playersDb,
+      summaryParsed = summaryParsed,
+      rules = activeRules,
+      liveStats = liveStats,
+      usedCachedLiveStats = usedCachedLiveStats
+    )
+    if (reconciled.hasLaggingCachedStats) {
+      hydrationIncomplete = true
+      resolvedStatsKey?.let { liveWeekStatsCache.remove(it) }
+    }
+
     return ScoringBreakdownFetchResult(
-      breakdowns = combined,
-      hasIncompleteBenchHydration = hydrationIncomplete
+      breakdowns = reconciled.breakdowns,
+      hasIncompleteBenchHydration = hydrationIncomplete,
+      reconciledMatchups = reconciled.matchups
     )
   }
 

@@ -135,7 +135,8 @@ data class FantasyPlayer(
 data class ScoringBreakdownLine(
   val category: String,
   val count: String,
-  val points: Double
+  val points: Double,
+  val ruleHint: String = ""
 )
 
 enum class StatLineFamily(val badge: String, val displayLabel: String) {
@@ -164,7 +165,8 @@ data class PlayerScoringAudit(
   val items: List<FormattedScoringLineItem>,
   val rawSum: Double,
   val officialScore: Double,
-  val hasRoundingOrBonusDelta: Boolean
+  val hasRoundingOrBonusDelta: Boolean,
+  val isWholePointRounding: Boolean = false
 )
 
 /**
@@ -173,20 +175,28 @@ data class PlayerScoringAudit(
  * TDs, fumbles, kicking, and IDP/Defense) and rolls them up to player & team totals.
  */
 object ScoringBreakdownFormatter {
+  private val distancePlayCategoryRegex = Regex("""^yd\s+|\byd\s+(?:field goal|.*td)\b""", RegexOption.IGNORE_CASE)
+  private val integerChunkUnits = listOf(10, 20, 25, 15, 30, 50, 5)
 
   fun auditPlayer(playerScore: PlayerLiveScore, precision: Int = 2): PlayerScoringAudit {
     val linePrecision = maxOf(2, precision.coerceIn(0, 4))
     val items = playerScore.breakdowns
       .filter { it.points != 0.0 || (it.count.toDoubleOrNull() ?: 0.0) != 0.0 }
-      .map { formatLine(it, precision = linePrecision) }
+      .map { formatLine(it, precision = precision) }
     val rawSum = playerScore.breakdowns.sumOf { it.points }
     val tolerance = if (precision >= 3) 0.0005 else 0.005
-    val hasDelta = items.isNotEmpty() && kotlin.math.abs(rawSum - playerScore.score) >= tolerance
+    val delta = kotlin.math.abs(rawSum - playerScore.score)
+    val hasDelta = items.isNotEmpty() && delta >= tolerance
+    val isWholePointRounding = precision == 0 &&
+      hasDelta &&
+      delta <= 0.5001 &&
+      kotlin.math.abs(kotlin.math.round(rawSum) - playerScore.score) < 0.01
     return PlayerScoringAudit(
       items = items,
       rawSum = rawSum,
       officialScore = playerScore.score,
-      hasRoundingOrBonusDelta = hasDelta
+      hasRoundingOrBonusDelta = hasDelta,
+      isWholePointRounding = isWholePointRounding
     )
   }
 
@@ -217,7 +227,9 @@ object ScoringBreakdownFormatter {
       lower.contains("two-point")
     val family = classifyFamily(cat, line.points)
     val qtyLabel = formatQuantity(line.count.trim(), lower)
-    val rateLabel = formatImpliedRate(line.count.trim(), line.points, lower)
+    val rateLabel = line.ruleHint.trim().ifEmpty {
+      formatImpliedRate(line.count.trim(), line.points, lower, precision)
+    }
     val signedPts = when {
       line.points > 0.0001 -> "+%.${linePrecision}f".format(line.points)
       line.points < -0.0001 -> "%.${linePrecision}f".format(line.points)
@@ -259,12 +271,15 @@ object ScoringBreakdownFormatter {
       lower.contains("pass breakup") ||
       lower.contains("points allowed") ||
       lower.contains("yards allowed") ||
+      lower.contains("point differential") ||
       lower.contains("tackle") ||
       lower.contains("assist") ||
       lower.contains("defensive") ||
       lower.contains("fumbles recovered") ||
+      lower.contains("fumble recoveries") ||
       lower.contains("forced fumble") ||
       lower.contains("safety") ||
+      lower.contains("safeties") ||
       lower.contains("blocked") ||
       (lower.contains("sack") && !lower.contains("sacked") && points >= -0.0001) ||
       (lower.contains("interception") && points >= -0.0001)
@@ -298,7 +313,17 @@ object ScoringBreakdownFormatter {
   }
 
   private fun prettifyCategory(raw: String): String {
-    return raw
+    val trimmed = raw.trim()
+    if (trimmed.startsWith("yd ", ignoreCase = true)) {
+      val rest = trimmed.drop(3).trim()
+      return when {
+        rest.equals("Field Goal", ignoreCase = true) -> "Field Goal"
+        rest.contains("TD", ignoreCase = true) || rest.contains("Touchdown", ignoreCase = true) ->
+          "${rest.replace(Regex("\\bTDs\\b"), "TD")} Bonus"
+        else -> rest
+      }
+    }
+    return trimmed
       .replace(Regex("\\bTDs\\b"), "TD")
       .replace(Regex("\\b2-Pt\\b", RegexOption.IGNORE_CASE), "2-Pt")
       .trim()
@@ -310,6 +335,14 @@ object ScoringBreakdownFormatter {
       kotlin.math.round(num).toLong().toString()
     } else {
       countStr
+    }
+    if (distancePlayCategoryRegex.containsMatchIn(lowerCategory)) {
+      return when {
+        lowerCategory.contains("field goal") -> "$cleanNum-yd FG"
+        Regex("""\btd(?:s)?\b""").containsMatchIn(lowerCategory) || lowerCategory.contains("touchdown") ->
+          "$cleanNum-yd TD"
+        else -> "$cleanNum yds"
+      }
     }
     val isSingular = cleanNum == "1" || cleanNum == "-1"
     return when {
@@ -337,10 +370,70 @@ object ScoringBreakdownFormatter {
     }
   }
 
-  private fun formatImpliedRate(countStr: String, points: Double, lowerCategory: String): String {
+  private fun formatImpliedRate(
+    countStr: String,
+    points: Double,
+    lowerCategory: String,
+    precision: Int = 2
+  ): String {
     val qty = countStr.toDoubleOrNull() ?: return ""
     if (kotlin.math.abs(qty) < 0.0001 || kotlin.math.abs(points) < 0.0001) return ""
+    // Tiered / range / distance-bonus rules do not have a constant per-unit multiplier.
+    if (
+      distancePlayCategoryRegex.containsMatchIn(lowerCategory) ||
+      lowerCategory.contains("points allowed") ||
+      lowerCategory.contains("yards allowed") ||
+      lowerCategory.contains("point differential")
+    ) {
+      return ""
+    }
+
+    if (lowerCategory.contains("yard") && !lowerCategory.contains("field goal")) {
+      val qtyInt = kotlin.math.round(qty).toInt()
+      val isWholeQty = kotlin.math.abs(qty - qtyInt) < 0.0001
+      val isWholePts = kotlin.math.abs(points - kotlin.math.round(points)) < 0.0001
+      if (precision == 0 && isWholeQty && isWholePts && points > 0.0) {
+        val matchingUnits = integerChunkUnits.filter { u ->
+          kotlin.math.abs(qtyInt) >= u && (qtyInt / u).toDouble() == points
+        }
+        val chosenUnit = when {
+          matchingUnits.size == 1 -> matchingUnits.single()
+          !lowerCategory.contains("pass") && 10 in matchingUnits -> 10
+          lowerCategory.contains("pass") && 20 in matchingUnits && 25 !in matchingUnits -> 20
+          lowerCategory.contains("pass") && 25 in matchingUnits && 20 !in matchingUnits -> 25
+          else -> null
+        }
+        if (chosenUnit != null) {
+          return "1/$chosenUnit yds"
+        }
+      }
+
+      val rate = points / qty
+      val roundedRate3 = kotlin.math.round(rate * 1000.0) / 1000.0
+      val thousandths = kotlin.math.abs(kotlin.math.round(rate * 1000.0).toInt())
+      if (thousandths > 0 && thousandths % 5 == 0 && kotlin.math.abs(roundedRate3 * qty - points) < 0.005) {
+        return if (thousandths % 10 == 0) {
+          "%+.2f/yd".format(roundedRate3)
+        } else {
+          "%+.3f/yd".format(roundedRate3)
+        }
+      }
+
+      if (isWholeQty && isWholePts && points > 0.0) {
+        val matchingUnits = integerChunkUnits.filter { u ->
+          kotlin.math.abs(qtyInt) >= u && (qtyInt / u).toDouble() == points
+        }
+        if (matchingUnits.size == 1) {
+          return "1/${matchingUnits.single()} yds"
+        }
+      }
+      return ""
+    }
+
     val rate = points / qty
+    val roundedRate2 = kotlin.math.round(rate * 100.0) / 100.0
+    if (kotlin.math.abs(roundedRate2 * qty - points) >= 0.01) return ""
+
     return when {
       lowerCategory.contains("field goal") || lowerCategory.contains("extra point") -> "%+.2f ea".format(rate)
       lowerCategory.contains("2-pt") || lowerCategory.contains("2pt") || lowerCategory.contains("two-point") ->
@@ -351,7 +444,6 @@ object ScoringBreakdownFormatter {
       lowerCategory == "rushes" || lowerCategory.contains("rushing attempt") || lowerCategory.contains("carries") ->
         "%+.2f/rush".format(rate)
       lowerCategory.contains("game") || lowerCategory.contains("bonus") -> "%+.2f ea".format(rate)
-      lowerCategory.contains("yard") -> "%+.2f/yd".format(rate)
       else -> "%+.2f ea".format(rate)
     }
   }

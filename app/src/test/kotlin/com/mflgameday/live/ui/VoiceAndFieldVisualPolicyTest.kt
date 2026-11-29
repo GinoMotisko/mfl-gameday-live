@@ -513,6 +513,55 @@ class VoiceAndFieldVisualPolicyTest {
     assertEquals("TD-scoring team (TBB 27) must remain kicking team after defensive 2-pt return", "27", defTwoPtRefined.possessionEspnId)
   }
 
+  @Test
+  fun scoringBreakdownFormatter_handlesIntegerChunkYardsDistanceBonusesAndNeverFabricatesPhonyRatesOrFalseRounding() {
+    // 1. Beerfest integer-chunk yardage rules (`1/10` yds) must NEVER claim +0.09/yd, +0.08/yd, or +0.10/yd on 72 yds -> 7.00!
+    val burdenYds = ScoringBreakdownFormatter.formatLine(ScoringBreakdownLine("Receiving Yards", "44", 4.00), precision = 0)
+    val londonYds = ScoringBreakdownFormatter.formatLine(ScoringBreakdownLine("Receiving Yards", "72", 7.00), precision = 0)
+    val meyersYds = ScoringBreakdownFormatter.formatLine(ScoringBreakdownLine("Receiving Yards", "36", 3.00), precision = 0)
+    val wardPassYds = ScoringBreakdownFormatter.formatLine(ScoringBreakdownLine("Passing Yards", "94", 4.00), precision = 0)
+
+    assertEquals("1/10 yds", burdenYds.rateLabel)
+    assertEquals("1/10 yds", londonYds.rateLabel)
+    assertEquals("1/10 yds", meyersYds.rateLabel)
+    assertEquals("1/20 yds", wardPassYds.rateLabel)
+
+    // True decimal yardage rules (e.g. WVC *0.05 and *0.10) still display exact decimal rates!
+    val tlawPassYds = ScoringBreakdownFormatter.formatLine(ScoringBreakdownLine("Passing Yards", "167", 8.35), precision = 2)
+    val bijanRushYds = ScoringBreakdownFormatter.formatLine(ScoringBreakdownLine("Rushing Yards", "73", 7.30), precision = 2)
+    assertEquals("+0.05/yd", tlawPassYds.rateLabel)
+    assertEquals("+0.10/yd", bijanRushYds.rateLabel)
+
+    // 2. Distance-bonus TD & FG categories (`yd Receiving TD`, `yd Field Goal`) must show yardage, NOT "41 TD" or "+0.0/TD"!
+    val odunzeDistTd = ScoringBreakdownFormatter.formatLine(ScoringBreakdownLine("yd Receiving TD", "41", 1.00), precision = 0)
+    val boswellDistFg = ScoringBreakdownFormatter.formatLine(ScoringBreakdownLine("yd Field Goal", "47", 4.00), precision = 0)
+    val billsTpa = ScoringBreakdownFormatter.formatLine(ScoringBreakdownLine("Total Points Allowed", "10", 4.00), precision = 0)
+
+    assertEquals("41-yd TD", odunzeDistTd.quantityLabel)
+    assertEquals("", odunzeDistTd.rateLabel)
+    assertEquals("47-yd FG", boswellDistFg.quantityLabel)
+    assertEquals("", boswellDistFg.rateLabel)
+    assertEquals("", billsTpa.rateLabel)
+
+    // 3. Whole-point rounding flag must ONLY be true when |rawSum - officialScore| <= 0.50 and round(rawSum) == officialScore!
+    val trueRounded = ScoringBreakdownFormatter.auditPlayer(
+      PlayerLiveScore("P01", score = 21.0, isStarter = true, gameSecondsRemaining = 0, breakdowns = listOf(ScoringBreakdownLine("Passing Yards", "268", 20.62))),
+      precision = 0
+    )
+    assertTrue(trueRounded.hasRoundingOrBonusDelta)
+    assertTrue(trueRounded.isWholePointRounding)
+
+    val multiPointDiscrepancy = ScoringBreakdownFormatter.auditPlayer(
+      PlayerLiveScore("15751", score = 6.0, isStarter = true, gameSecondsRemaining = 1800, breakdowns = listOf(
+        ScoringBreakdownLine("Receiving Yards", "72", 7.0),
+        ScoringBreakdownLine("Receptions", "4", 4.0)
+      )),
+      precision = 0
+    )
+    assertTrue(multiPointDiscrepancy.hasRoundingOrBonusDelta)
+    assertFalse("11.00 vs 6.0 must NEVER be classified as whole-point rounding!", multiPointDiscrepancy.isWholePointRounding)
+  }
+
   private fun classifyOrDefault(
     phase: GamePhase,
     isLiveDown: Boolean,
