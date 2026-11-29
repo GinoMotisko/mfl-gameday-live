@@ -1,7 +1,9 @@
 package com.mflgameday.live.engine
 
+import com.mflgameday.live.data.MflAjaxPlayerMeta
 import com.mflgameday.live.data.RawMflFranchiseLive
 import com.mflgameday.live.data.RawMflMatchup
+import com.mflgameday.live.data.RawMflPlayerScore
 import com.mflgameday.live.model.AnnouncementScope
 import com.mflgameday.live.model.BenchInsight
 import com.mflgameday.live.model.ExposureRole
@@ -164,12 +166,24 @@ object BestBallAndPaceCalculator {
     var starters = mappedPlayers.filter { it.isStarter }.sortedWith(playerComparator(playersDb))
     var bench = mappedPlayers.filter { !it.isStarter }.sortedWith(playerComparator(playersDb))
 
-    // In Best Ball leagues before any starter flags are set by MFL, synthesize optimal starters
+    // In Best Ball leagues before any starter flags are set by MFL, synthesize optimal starters respecting position limits
     if (config.isBestBall && starters.isEmpty() && bench.isNotEmpty()) {
-      val sortedByPace = bench.sortedByDescending { max(it.score, it.livePaceProjection) }
-      val count = config.starterCount.coerceAtLeast(1)
-      starters = sortedByPace.take(count).map { it.copy(isStarter = true) }.sortedWith(playerComparator(playersDb))
-      val starterIds = starters.map { it.playerId }.toSet()
+      val syntheticRaw = bench.map { b ->
+        RawMflPlayerScore(
+          playerId = b.playerId,
+          score = max(b.score, b.livePaceProjection),
+          isStarter = false,
+          gameSecondsRemaining = b.gameSecondsRemaining
+        )
+      }
+      val starterIds = solveBestBallOptimalStarterIds(
+        players = syntheticRaw,
+        config = config,
+        playersDb = playersDb
+      )
+      starters = bench.filter { it.playerId in starterIds }
+        .map { it.copy(isStarter = true) }
+        .sortedWith(playerComparator(playersDb))
       bench = bench.filter { it.playerId !in starterIds }
     }
 
@@ -295,6 +309,126 @@ object BestBallAndPaceCalculator {
       val idx = positionOrder.indexOfFirst { it.equals(pos, ignoreCase = true) }
       if (idx == -1) positionOrder.size else idx
     }.thenByDescending { it.score }
+
+  /**
+   * Computes MFL's exact Best Ball (`bestLineup = Yes`) optimal counting starter IDs
+   * against live player scores while enforcing `config.positionLimits` (`min..max`, e.g. `QB 1-2`,
+   * `RB 2-4`, `WR 2-4`, `TE 1-3`, `Def 1`) and `config.starterCount`.
+   * Breaks score ties deterministically by preserving MFL's existing `isStarter` flag first,
+   * then remaining game seconds, then player ID.
+   */
+  fun solveBestBallOptimalStarterIds(
+    players: List<RawMflPlayerScore>,
+    config: LeagueConfig,
+    playersDb: Map<String, FantasyPlayer>,
+    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+    byeTeams: Set<String> = emptySet()
+  ): Set<String> {
+    if (players.isEmpty()) return emptySet()
+    val maxSlots = config.starterCount.coerceAtLeast(1)
+    if (config.positionLimits.isEmpty()) {
+      return players
+        .sortedWith(
+          compareByDescending<RawMflPlayerScore> { kotlin.math.round(it.score * 10_000.0) }
+            .thenByDescending { it.isStarter }
+            .thenByDescending { it.gameSecondsRemaining }
+            .thenBy { it.playerId }
+        )
+        .take(maxSlots)
+        .mapTo(LinkedHashSet()) { it.playerId }
+    }
+
+    val canonicalLimits = LinkedHashMap<String, Pair<Int, Int>>()
+    for ((rawPos, rawLimit) in config.positionLimits) {
+      val cleanPos = rawPos.trim()
+      if (cleanPos.isEmpty()) continue
+      val bounds = parsePositionLimitBounds(rawLimit, maxSlots)
+      canonicalLimits[cleanPos] = bounds
+    }
+    if (canonicalLimits.isEmpty()) {
+      return players.filter { it.isStarter }.mapTo(LinkedHashSet()) { it.playerId }
+    }
+
+    fun canonicalPosFor(playerId: String): String {
+      val ajaxMeta = ajaxPlayers[playerId]
+      val rawPos = ajaxMeta?.lineupPos?.ifBlank { null }
+        ?: ajaxMeta?.rulePos?.ifBlank { null }
+        ?: playersDb[playerId]?.position.orEmpty()
+      return canonicalLimits.keys.firstOrNull { it.equals(rawPos, ignoreCase = true) } ?: rawPos
+    }
+
+    fun isFreeAgentOrByeZero(p: RawMflPlayerScore): Boolean {
+      if (kotlin.math.abs(p.score) > 0.0001) return false
+      val team = (ajaxPlayers[p.playerId]?.nflTeam?.ifBlank { null }
+        ?: playersDb[p.playerId]?.team?.code)?.uppercase()
+      return team == "FA" || team == "FA*" || (team != null && team in byeTeams)
+    }
+
+    val sorted = players.sortedWith(
+      compareBy<RawMflPlayerScore> { isFreeAgentOrByeZero(it) }
+        .thenByDescending { kotlin.math.round(it.score * 10_000.0) }
+        .thenByDescending { it.isStarter }
+        .thenByDescending { it.gameSecondsRemaining }
+        .thenBy { it.playerId }
+    )
+
+    val rosterCountsByPos = HashMap<String, Int>()
+    for (p in sorted) {
+      val pos = canonicalPosFor(p.playerId)
+      rosterCountsByPos[pos] = (rosterCountsByPos[pos] ?: 0) + 1
+    }
+
+    var effectiveTarget = maxSlots
+    for ((pos, minMax) in canonicalLimits) {
+      val available = rosterCountsByPos[pos] ?: 0
+      if (minMax.first > available) {
+        effectiveTarget -= (minMax.first - available)
+      }
+    }
+    effectiveTarget = effectiveTarget.coerceAtLeast(0)
+
+    val selectedIds = LinkedHashSet<String>(effectiveTarget)
+    val selectedByPos = HashMap<String, Int>()
+
+    // Pass 1: satisfy minimum starter count for every required position
+    for (p in sorted) {
+      if (selectedIds.size >= effectiveTarget) break
+      val pos = canonicalPosFor(p.playerId)
+      val bounds = canonicalLimits[pos] ?: continue
+      val have = selectedByPos[pos] ?: 0
+      if (have < bounds.first) {
+        selectedIds.add(p.playerId)
+        selectedByPos[pos] = have + 1
+      }
+    }
+
+    // Pass 2: fill remaining flex slots with highest scorers up to each position's max limit
+    for (p in sorted) {
+      if (selectedIds.size >= effectiveTarget) break
+      if (p.playerId in selectedIds) continue
+      val pos = canonicalPosFor(p.playerId)
+      val bounds = canonicalLimits[pos] ?: continue
+      val have = selectedByPos[pos] ?: 0
+      if (have < bounds.second) {
+        selectedIds.add(p.playerId)
+        selectedByPos[pos] = have + 1
+      }
+    }
+
+    return selectedIds
+  }
+
+  private fun parsePositionLimitBounds(limitStr: String, fallbackMax: Int): Pair<Int, Int> {
+    val clean = limitStr.trim()
+    if ('-' in clean) {
+      val parts = clean.split('-', limit = 2)
+      val min = parts[0].trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+      val max = parts[1].trim().toIntOrNull()?.coerceAtLeast(min) ?: fallbackMax
+      return min to max
+    }
+    val exact = clean.toIntOrNull()?.coerceAtLeast(0) ?: 0
+    return exact to exact
+  }
 
   /**
    * Builds a unified Cross-League Player Exposure map across ALL active leagues,

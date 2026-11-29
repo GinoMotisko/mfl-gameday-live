@@ -1,8 +1,11 @@
 package com.mflgameday.live.data
 
+import com.mflgameday.live.engine.BestBallAndPaceCalculator
 import com.mflgameday.live.model.FantasyPlayer
+import com.mflgameday.live.model.LeagueConfig
 import com.mflgameday.live.model.ScoringBreakdownLine
 import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.round
 
 enum class MflStatSource {
@@ -15,7 +18,8 @@ data class MflAjaxPlayerMeta(
   val id: String,
   val pos: String,
   val nflTeam: String,
-  val rulePos: String
+  val rulePos: String,
+  val lineupPos: String = rulePos
 )
 
 data class MflCompiledScoringRule(
@@ -51,23 +55,45 @@ data class MflAjaxLeagueRules(
   val nflGameOpponents: Map<String, String>,
   val nflGameStatuses: Map<String, String>,
   val ruleBlocks: List<MflPositionRuleBlock>,
+  val nflGameKickoffSecs: Map<String, Long> = emptyMap(),
+  val precision: Int? = null,
+  val isBestLineup: Boolean = false,
+  val numStarters: Int? = null,
+  val minPosLimits: Map<String, Int> = emptyMap(),
+  val maxPosLimits: Map<String, Int> = emptyMap(),
+  val homeFieldAdvantages: Map<String, Double> = emptyMap(),
+  val franchiseAdjustments: Map<String, Double> = emptyMap(),
   val fetchedAtMs: Long = System.currentTimeMillis()
 )
 
 data class MflLiveWeekStats(
   val playerStats: Map<String, Map<String, String>>,
-  val teamStats: Map<String, Map<String, String>>
+  val teamStats: Map<String, Map<String, String>>,
+  val lastUpdateEpochSecs: Long? = null
+)
+
+data class LiveMatchupReconciliation(
+  val breakdowns: Map<String, List<ScoringBreakdownLine>>,
+  val matchups: List<RawMflMatchup>,
+  val hasLaggingCachedStats: Boolean = false
 )
 
 /**
  * Evaluates MFL's `ajax_ls` compiled `score_player(pid,ppos)` league rules against MFL's
- * global `live_stats_<week>.txt` feed so bench (`nonstarter`) players in standard head-to-head
- * leagues receive exact per-category breakdowns even when MFL's legacy `live_scoring_summary`
- * omits non-starters.
+ * global `live_stats_<week>.txt` feed so player totals, per-category breakdowns, game clocks,
+ * Best Ball optimal starters, and franchise scores reconcile into a single consistent source
+ * of truth even when MFL's legacy `export?TYPE=liveScoring` lags or drops active games mid-write.
  */
 object MflLiveStatsBreakdownCalculator {
   private val xmlBaseRegex = Regex("""xmlBaseURL\s*=\s*['"]([^'"]+)['"]""")
   private val usesIdpsRegex = Regex("""ls_uses_idps\s*=\s*(\d+)""")
+  private val precisionRegex = Regex("""var\s+precision\s*=\s*(\d+)""")
+  private val bestLineupRegex = Regex("""ls_best_lineup\s*=\s*(\d+)""")
+  private val numStartersRegex = Regex("""ls_num_starters\s*=\s*(\d+)""")
+  private val minPosRegex = Regex("""ls_min_pos\[\s*['"]([^'"]+)['"]\s*\]\s*=\s*(\d+)""")
+  private val maxPosRegex = Regex("""ls_max_pos\[\s*['"]([^'"]+)['"]\s*\]\s*=\s*(\d+)""")
+  private val hfaRegex = Regex("""ls_hfa\[\s*['"]([^'"]+)['"]\s*\]\s*=\s*(-?[0-9.]+)""")
+  private val adjustObjRegex = Regex("""ls_adjust\[\s*['"]([^'"]+)['"]\s*\]\s*=\s*\{[^}]*?\bvalue\s*:\s*(-?[0-9.]+)""")
   private val catEntryRegex = Regex("""['"]([^'"]+)['"]\s*:\s*['"]([^'"]*)['"]""")
   private val listEntryRegex = Regex("""['"]([^'"]+)['"]\s*:\s*1""")
   private val teamPosEntryRegex = Regex("""([A-Za-z0-9_]+)\s*:\s*1""")
@@ -76,9 +102,10 @@ object MflLiveStatsBreakdownCalculator {
   )
   private val gameOppRegex = Regex("""ls_nfl_games\[\s*['"]([A-Za-z0-9]+)['"]\s*\]\.opp\s*=\s*['"]([A-Za-z0-9]+)['"]""")
   private val gameStatusRegex = Regex("""ls_nfl_games\[\s*['"]([A-Za-z0-9]+)['"]\s*\]\.status\s*=\s*['"]([A-Za-z0-9]+)['"]""")
+  private val gameTimeRegex = Regex("""ls_nfl_games\[\s*['"]([A-Za-z0-9]+)['"]\s*\]\.time\s*=\s*(\d+)""")
   private val posRegexCond = Regex("""/([^/]+)/([i]*)\.test\(\s*ppos\s*\)""")
   private val posEqualsCond = Regex("""ppos\s*==\s*['"]([^'"]+)['"]""")
-  private val valAssignRegex = Regex("""val\s*=\s*ls_(t)?stats\[\s*(pid|opp)\s*\]\[\s*['"]([^'"]+)['"]\s*\]""")
+  private val valAssignRegex = Regex("""ls_(t)?stats\[\s*(pid|opp)\s*\]\[\s*['"]([^'"]+)['"]\s*\]""")
   private val valZeroDefaultRegex = Regex("""val\s*==\s*undefined\s*\)\s*\{\s*val\s*=\s*['"]0['"]""")
   private val lsGetPointsRegex = Regex(
     """ls_get_points\(\s*['"]([^'"]+)['"]\s*,\s*val\s*,\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]\s*\)"""
@@ -87,6 +114,15 @@ object MflLiveStatsBreakdownCalculator {
   fun parseAjaxLeagueRules(html: String): MflAjaxLeagueRules {
     val xmlBase = xmlBaseRegex.find(html)?.groupValues?.get(1)?.trim()
     val usesIdps = usesIdpsRegex.find(html)?.groupValues?.get(1)?.toIntOrNull() == 1
+    val precision = precisionRegex.find(html)?.groupValues?.get(1)?.toIntOrNull()
+    val isBestLineup = bestLineupRegex.find(html)?.groupValues?.get(1)?.toIntOrNull() == 1
+    val numStarters = numStartersRegex.find(html)?.groupValues?.get(1)?.toIntOrNull()
+    val minPos = minPosRegex.findAll(html).associate {
+      it.groupValues[1].trim() to (it.groupValues[2].toIntOrNull() ?: 0)
+    }
+    val maxPos = maxPosRegex.findAll(html).associate {
+      it.groupValues[1].trim() to (it.groupValues[2].toIntOrNull() ?: 0)
+    }
 
     val catDesc = extractJsObjectBlock(html, "ls_cat_desc")?.let { block ->
       catEntryRegex.findAll(block).associate { it.groupValues[1] to it.groupValues[2] }
@@ -111,7 +147,8 @@ object MflLiveStatsBreakdownCalculator {
           id = id,
           pos = pos,
           nflTeam = nflTeam,
-          rulePos = pos.ifBlank { lpos }
+          rulePos = pos.ifBlank { lpos },
+          lineupPos = lpos.ifBlank { pos }
         )
       }
     }
@@ -122,6 +159,18 @@ object MflLiveStatsBreakdownCalculator {
     val statuses = gameStatusRegex.findAll(html).associate {
       it.groupValues[1].uppercase() to it.groupValues[2].uppercase()
     }
+    val kickoffSecs = gameTimeRegex.findAll(html).mapNotNull { m ->
+      val t = m.groupValues[2].toLongOrNull() ?: return@mapNotNull null
+      m.groupValues[1].uppercase() to t
+    }.toMap()
+    val hfaMap = hfaRegex.findAll(html).mapNotNull { m ->
+      val v = m.groupValues[2].toDoubleOrNull() ?: return@mapNotNull null
+      m.groupValues[1].trim() to v
+    }.toMap()
+    val adjustMap = adjustObjRegex.findAll(html).mapNotNull { m ->
+      val v = m.groupValues[2].toDoubleOrNull() ?: return@mapNotNull null
+      m.groupValues[1].trim() to v
+    }.toMap()
 
     val ruleBlocks = parseScorePlayerRuleBlocks(html)
 
@@ -134,22 +183,39 @@ object MflLiveStatsBreakdownCalculator {
       players = players,
       nflGameOpponents = opponents,
       nflGameStatuses = statuses,
-      ruleBlocks = ruleBlocks
+      ruleBlocks = ruleBlocks,
+      nflGameKickoffSecs = kickoffSecs,
+      precision = precision,
+      isBestLineup = isBestLineup,
+      numStarters = numStarters,
+      minPosLimits = minPos,
+      maxPosLimits = maxPos,
+      homeFieldAdvantages = hfaMap,
+      franchiseAdjustments = adjustMap
     )
   }
 
   fun parseLiveWeekStats(rawText: String): MflLiveWeekStats {
     if (rawText.isBlank()) return MflLiveWeekStats(emptyMap(), emptyMap())
-    val playerStats = HashMap<String, Map<String, String>>(1024)
-    val teamStats = HashMap<String, Map<String, String>>(64)
+    val playerStats = HashMap<String, MutableMap<String, String>>(1024)
+    val teamStats = HashMap<String, MutableMap<String, String>>(64)
+    var lastUpdateEpochSecs: Long? = null
     val normalized = rawText.replace("\r", "")
     for (rawLine in normalized.split('\n')) {
       val line = rawLine.trim()
       if (line.isEmpty()) continue
       val fields = line.split('|')
       val key = fields[0].trim()
-      if (key.isEmpty() || key == "DATE" || key == "REFRESH" || key == "TICKER") continue
-      val statsMap = LinkedHashMap<String, String>(fields.size)
+      if (key.isEmpty() || key == "REFRESH" || key == "TICKER") continue
+      if (key == "DATE") {
+        lastUpdateEpochSecs = fields.getOrNull(1)?.trim()?.toLongOrNull()
+        continue
+      }
+      val targetMap = if (key.all(Char::isDigit)) {
+        playerStats.getOrPut(key) { LinkedHashMap() }
+      } else {
+        teamStats.getOrPut(key.uppercase()) { LinkedHashMap() }
+      }
       for (i in 1 until fields.size) {
         val token = fields[i].trim()
         if (token.isEmpty()) continue
@@ -158,16 +224,109 @@ object MflLiveStatsBreakdownCalculator {
         val code = token.substring(0, spaceIdx).trim()
         val value = token.substring(spaceIdx + 1).trim()
         if (code.isNotEmpty()) {
-          statsMap[code] = value
+          targetMap[code] = value
         }
       }
-      if (key.all(Char::isDigit)) {
-        playerStats[key] = statsMap
-      } else {
-        teamStats[key.uppercase()] = statsMap
+    }
+    return MflLiveWeekStats(
+      playerStats = playerStats,
+      teamStats = teamStats,
+      lastUpdateEpochSecs = lastUpdateEpochSecs
+    )
+  }
+
+  /**
+   * Protects against MFL's non-atomic ~40s `live_stats_<week>.txt` rewrite window where an entire
+   * active NFL game's team/player lines momentarily disappear for a single cycle.
+   */
+  fun mergePreservingActiveGames(
+    previous: MflLiveWeekStats?,
+    fresh: MflLiveWeekStats,
+    rules: MflAjaxLeagueRules
+  ): MflLiveWeekStats {
+    if (previous == null || (previous.teamStats.isEmpty() && previous.playerStats.isEmpty())) {
+      return fresh
+    }
+    val droppedTeams = previous.teamStats.keys.filter { it !in fresh.teamStats }.toSet()
+    if (droppedTeams.isEmpty()) return fresh
+
+    val mergedTeams = LinkedHashMap<String, Map<String, String>>(fresh.teamStats.size + droppedTeams.size)
+    mergedTeams.putAll(fresh.teamStats)
+    for (team in droppedTeams) {
+      previous.teamStats[team]?.let { mergedTeams[team] = it }
+    }
+
+    val mergedPlayers = LinkedHashMap<String, Map<String, String>>(fresh.playerStats.size + 64)
+    mergedPlayers.putAll(fresh.playerStats)
+    for ((pid, prevMap) in previous.playerStats) {
+      if (pid in mergedPlayers) continue
+      val pTeam = rules.players[pid]?.nflTeam?.uppercase()
+      if (pTeam == null || pTeam in droppedTeams) {
+        mergedPlayers[pid] = prevMap
       }
     }
-    return MflLiveWeekStats(playerStats = playerStats, teamStats = teamStats)
+
+    return MflLiveWeekStats(
+      playerStats = mergedPlayers,
+      teamStats = mergedTeams,
+      lastUpdateEpochSecs = fresh.lastUpdateEpochSecs ?: previous.lastUpdateEpochSecs
+    )
+  }
+
+  internal fun resolveTeamGameClock(
+    nflTeam: String,
+    rules: MflAjaxLeagueRules,
+    liveStats: MflLiveWeekStats
+  ): Pair<String?, Int?> {
+    val team = nflTeam.uppercase()
+    val explicitStatus = rules.nflGameStatuses[team]?.uppercase()
+    val teamMap = liveStats.teamStats[team]
+    if (explicitStatus != null) {
+      return when (explicitStatus) {
+        "OVER", "FINAL" -> "OVER" to 0
+        "BYE" -> "BYE" to 0
+        "SCHED" -> "SCHED" to 3600
+        "INPROG" -> "INPROG" to teamMap?.let(::parseSecsRemainingFromTeamStats)
+        else -> explicitStatus to null
+      }
+    }
+    val kickoffSec = rules.nflGameKickoffSecs[team]
+    if (kickoffSec == 0L || rules.nflGameOpponents[team] == "BYE") {
+      return "BYE" to 0
+    }
+    if (teamMap != null) {
+      val quarter = teamMap["QUARTER"]?.trim()
+      return when {
+        quarter == null -> "INPROG" to null
+        quarter.isEmpty() || quarter.equals("F", ignoreCase = true) -> "OVER" to 0
+        else -> "INPROG" to parseSecsRemainingFromTeamStats(teamMap)
+      }
+    }
+    val lastSec = liveStats.lastUpdateEpochSecs
+    if (kickoffSec != null && lastSec != null && kickoffSec > lastSec) {
+      return "SCHED" to 3600
+    }
+    return null to null
+  }
+
+  private fun parseSecsRemainingFromTeamStats(teamMap: Map<String, String>): Int? {
+    val quarter = teamMap["QUARTER"]?.trim() ?: return null
+    if (quarter.isEmpty() || quarter.equals("F", ignoreCase = true)) return 0
+    val remRaw = teamMap["REMAINING"]?.trim().orEmpty()
+    val remParts = remRaw.split(':')
+    val periodSecs = if (remParts.size == 2) {
+      (remParts[0].trim().toIntOrNull() ?: 0) * 60 + (remParts[1].trim().toIntOrNull() ?: 0)
+    } else {
+      0
+    }
+    return when {
+      quarter.equals("H", ignoreCase = true) -> periodSecs + 1800
+      quarter.equals("O", ignoreCase = true) -> periodSecs
+      else -> {
+        val qNum = quarter.toIntOrNull() ?: 4
+        if (qNum > 4) periodSecs else periodSecs + (4 - qNum).coerceAtLeast(0) * 900
+      }
+    }
   }
 
   fun computeBreakdownsForPlayer(
@@ -187,12 +346,17 @@ object MflLiveStatsBreakdownCalculator {
       rulePos.equals("Def", ignoreCase = true) ||
       (fallbackPlayer?.isTeamUnit == true)
 
-    val gameStatus = rules.nflGameStatuses[nflTeam]
+    val (gameStatus, _) = resolveTeamGameClock(nflTeam, rules, liveStats)
     val hasLiveOrFinalGame = gameStatus == "INPROG" || gameStatus == "OVER"
+    val hasPlayerStats = !isTeamPos && liveStats.playerStats[playerId] != null
     val gameHasStarted = hasLiveOrFinalGame ||
+      hasPlayerStats ||
       (rawScore != null && (rawScore.gameSecondsRemaining < 3600 || abs(rawScore.score) > 0.001))
 
-    if (rawScore != null && rawScore.gameSecondsRemaining >= 3600 && abs(rawScore.score) <= 0.001 && !hasLiveOrFinalGame) {
+    if (
+      gameStatus == "SCHED" ||
+      (rawScore != null && rawScore.gameSecondsRemaining >= 3600 && abs(rawScore.score) <= 0.001 && !hasLiveOrFinalGame && !hasPlayerStats)
+    ) {
       return emptyList()
     }
     if (isTeamPos) {
@@ -241,11 +405,13 @@ object MflLiveStatsBreakdownCalculator {
               if (abs(roundedPts) > 1e-6) {
                 val categoryDesc = rules.catDesc[rule.stat]?.takeIf { it.isNotBlank() } ?: rule.stat
                 val cleanCount = formatRawCount(singleVal)
+                val hint = formatRuleHint(rule, categoryDesc)
                 lines.add(
                   ScoringBreakdownLine(
                     category = categoryDesc,
                     count = cleanCount,
-                    points = roundedPts
+                    points = roundedPts,
+                    ruleHint = hint
                   )
                 )
               }
@@ -256,6 +422,271 @@ object MflLiveStatsBreakdownCalculator {
       }
     }
     return lines
+  }
+
+  /**
+   * Reconciles `export?TYPE=liveScoring` matchups with real-time `ajax_ls` + `live_stats_<week>.txt`
+   * and `live_scoring_summary` breakdowns so player scores, breakdown sums, game clocks,
+   * Best Ball optimal starters, and franchise scores never split-brain.
+   */
+  fun reconcileLiveMatchups(
+    config: LeagueConfig,
+    rawMatchups: List<RawMflMatchup>,
+    playersDb: Map<String, FantasyPlayer>,
+    summaryParsed: Map<String, ParsedPlayerSummaryBreakdown>,
+    rules: MflAjaxLeagueRules?,
+    liveStats: MflLiveWeekStats?,
+    usedCachedLiveStats: Boolean = false
+  ): LiveMatchupReconciliation {
+    val precision = (rules?.precision ?: config.precision).coerceIn(0, 4)
+    val scoreTolerance = if (precision == 0) 0.55 else 0.05
+    val finalBreakdowns = LinkedHashMap<String, List<ScoringBreakdownLine>>()
+    for ((pid, entry) in summaryParsed) {
+      if (entry.lines.isNotEmpty()) {
+        finalBreakdowns[pid] = entry.lines
+      }
+    }
+
+    val reconciledScoreByPlayer = HashMap<String, Double>()
+    val reconciledRemByPlayer = HashMap<String, Int>()
+    var hasLaggingCachedStats = false
+
+    val uniquePlayers = rawMatchups
+      .flatMap { it.franchises }
+      .flatMap { it.players }
+      .distinctBy { it.playerId }
+
+    for (p in uniquePlayers) {
+      val fallbackPlayer = playersDb[p.playerId]
+      val ajaxMeta = rules?.players?.get(p.playerId)
+      val nflTeam = (ajaxMeta?.nflTeam?.ifBlank { null } ?: fallbackPlayer?.team?.code)?.uppercase()
+      val teamClock = if (rules != null && liveStats != null && !nflTeam.isNullOrBlank()) {
+        resolveTeamGameClock(nflTeam, rules, liveStats)
+      } else {
+        null to null
+      }
+      val resolvedRem = when (teamClock.first) {
+        "INPROG" -> teamClock.second ?: p.gameSecondsRemaining
+        "OVER", "BYE" -> 0
+        "SCHED" -> 3600
+        else -> p.gameSecondsRemaining
+      }
+      reconciledRemByPlayer[p.playerId] = resolvedRem
+
+      val ajaxLines = if (rules != null && liveStats != null && rules.ruleBlocks.isNotEmpty()) {
+        computeBreakdownsForPlayer(
+          playerId = p.playerId,
+          rawScore = p,
+          fallbackPlayer = fallbackPlayer,
+          rules = rules,
+          liveStats = liveStats
+        )
+      } else {
+        emptyList()
+      }
+      val ajaxSum = ajaxLines.sumOf { it.points }
+      val ajaxOfficial = roundToPrecision(ajaxSum, precision)
+
+      val summaryEntry = summaryParsed[p.playerId]
+      val summaryLines = summaryEntry?.lines.orEmpty()
+      val summaryRawSum = summaryLines.sumOf { it.points }
+      val summaryOfficial = summaryEntry?.displayedScore ?: roundToPrecision(summaryRawSum, precision)
+
+      if (usedCachedLiveStats && rules != null && liveStats != null && abs(p.score) > 0.001) {
+        if (ajaxLines.isEmpty() || abs(ajaxOfficial - p.score) > scoreTolerance) {
+          if (p.score > ajaxOfficial + scoreTolerance) {
+            hasLaggingCachedStats = true
+            if (summaryLines.isNotEmpty() && abs(summaryOfficial - p.score) <= scoreTolerance) {
+              finalBreakdowns[p.playerId] = summaryLines
+            } else if (ajaxLines.isNotEmpty()) {
+              finalBreakdowns[p.playerId] = ajaxLines
+            }
+            reconciledScoreByPlayer[p.playerId] = p.score
+            continue
+          }
+        }
+      }
+
+      val teamOrPlayerInLiveStats = liveStats != null && (
+        (!nflTeam.isNullOrBlank() && nflTeam in liveStats.teamStats) ||
+          p.playerId in liveStats.playerStats
+        )
+
+      when {
+        ajaxLines.isNotEmpty() && summaryLines.isNotEmpty() -> {
+          val hasUnsupportedSummaryCat = rules != null && summaryLines.any { ln ->
+            rules.catDesc.values.none { desc -> desc.equals(ln.category, ignoreCase = true) }
+          }
+          if (
+            hasUnsupportedSummaryCat &&
+            abs(summaryOfficial - p.score) <= scoreTolerance &&
+            abs(ajaxOfficial - p.score) > scoreTolerance
+          ) {
+            finalBreakdowns[p.playerId] = summaryLines
+            reconciledScoreByPlayer[p.playerId] = summaryOfficial
+          } else if (summaryOfficial > ajaxOfficial + scoreTolerance && !teamOrPlayerInLiveStats) {
+            finalBreakdowns[p.playerId] = summaryLines
+            reconciledScoreByPlayer[p.playerId] = summaryOfficial
+          } else {
+            finalBreakdowns[p.playerId] = ajaxLines
+            reconciledScoreByPlayer[p.playerId] = ajaxOfficial
+          }
+        }
+        ajaxLines.isNotEmpty() -> {
+          finalBreakdowns[p.playerId] = ajaxLines
+          reconciledScoreByPlayer[p.playerId] = ajaxOfficial
+        }
+        summaryLines.isNotEmpty() -> {
+          finalBreakdowns[p.playerId] = summaryLines
+          reconciledScoreByPlayer[p.playerId] = if (rules == null && p.score > summaryOfficial + scoreTolerance) {
+            p.score
+          } else {
+            summaryOfficial
+          }
+        }
+        else -> {
+          reconciledScoreByPlayer[p.playerId] = p.score
+        }
+      }
+    }
+
+    val effectiveBestBallConfig = if ((config.isBestBall || rules?.isBestLineup == true) && config.positionLimits.isEmpty() && rules != null && rules.maxPosLimits.isNotEmpty()) {
+      val derivedLimits = LinkedHashMap<String, String>()
+      for ((pos, maxLim) in rules.maxPosLimits) {
+        val minLim = rules.minPosLimits[pos] ?: 0
+        derivedLimits[pos] = if (minLim == maxLim) "$minLim" else "$minLim-$maxLim"
+      }
+      config.copy(
+        isBestBall = true,
+        starterCount = rules.numStarters ?: config.starterCount,
+        positionLimits = derivedLimits
+      )
+    } else if (rules?.isBestLineup == true && !config.isBestBall) {
+      config.copy(isBestBall = true)
+    } else {
+      config
+    }
+
+    val reconciledMatchups = rawMatchups.map { matchup ->
+      RawMflMatchup(
+        franchises = matchup.franchises.map { franchise ->
+          if (franchise.players.isEmpty()) {
+            franchise
+          } else {
+            val withReconciledScores = franchise.players.map { p ->
+              p.copy(
+                score = reconciledScoreByPlayer[p.playerId] ?: p.score,
+                gameSecondsRemaining = reconciledRemByPlayer[p.playerId] ?: p.gameSecondsRemaining
+              )
+            }
+
+            val byeTeams = if (rules != null) {
+              rules.nflGameOpponents.filterValues { it.equals("BYE", ignoreCase = true) }.keys +
+                rules.nflGameKickoffSecs.filterValues { it == 0L }.keys
+            } else {
+              emptySet()
+            }
+
+            val finalPlayers = if (effectiveBestBallConfig.isBestBall) {
+              val optimalStarterIds = BestBallAndPaceCalculator.solveBestBallOptimalStarterIds(
+                players = withReconciledScores,
+                config = effectiveBestBallConfig,
+                playersDb = playersDb,
+                ajaxPlayers = rules?.players.orEmpty(),
+                byeTeams = byeTeams
+              )
+              withReconciledScores.map { p -> p.copy(isStarter = p.playerId in optimalStarterIds) }
+            } else {
+              withReconciledScores
+            }
+
+            val anyPlayerChanged = finalPlayers.indices.any { idx ->
+              val orig = franchise.players[idx]
+              val upd = finalPlayers[idx]
+              orig.isStarter != upd.isStarter || abs(orig.score - upd.score) > 0.0005
+            }
+
+            val teamAdjustment = if (rules != null) {
+              (rules.homeFieldAdvantages[franchise.franchiseId] ?: 0.0) +
+                (rules.franchiseAdjustments[franchise.franchiseId] ?: 0.0)
+            } else if (!anyPlayerChanged) {
+              val originalStarterSum = franchise.players.filter { it.isStarter }.sumOf { it.score }
+              franchise.score - originalStarterSum
+            } else {
+              0.0
+            }
+
+            val reconciledStarterSum = finalPlayers.filter { it.isStarter }.sumOf { it.score }
+            val reconciledTeamScore = if (rules != null || anyPlayerChanged) {
+              roundToPrecision(reconciledStarterSum + teamAdjustment, precision)
+            } else {
+              franchise.score
+            }
+            val startersOnly = finalPlayers.filter { it.isStarter }
+
+            franchise.copy(
+              score = reconciledTeamScore,
+              playersCurrentlyPlaying = startersOnly.count { it.gameSecondsRemaining in 1..3599 },
+              playersYetToPlay = startersOnly.count { it.gameSecondsRemaining >= 3600 },
+              gameSecondsRemaining = startersOnly.sumOf { it.gameSecondsRemaining },
+              players = finalPlayers
+            )
+          }
+        }
+      )
+    }
+
+    return LiveMatchupReconciliation(
+      breakdowns = finalBreakdowns,
+      matchups = reconciledMatchups,
+      hasLaggingCachedStats = hasLaggingCachedStats
+    )
+  }
+
+  internal fun roundToPrecision(value: Double, precision: Int): Double {
+    val clamped = precision.coerceIn(0, 4)
+    val factor = 10.0.pow(clamped)
+    // Matches MFL's `format_points` (`points + 0.00000001` half-up stabilization)
+    return round((value + 1e-8) * factor) / factor
+  }
+
+  private fun formatRuleHint(rule: MflCompiledScoringRule, categoryDesc: String): String {
+    val lower = categoryDesc.lowercase()
+    if (
+      lower.startsWith("yd ") ||
+      lower.contains("points allowed") ||
+      lower.contains("yards allowed") ||
+      lower.contains("point differential")
+    ) {
+      return ""
+    }
+    val form = rule.formula.trim()
+    if (form.startsWith("*")) {
+      val mult = form.substring(1).toDoubleOrNull() ?: return ""
+      if (abs(mult) < 1e-6) return ""
+      return when {
+        lower.contains("yard") -> {
+          val thousandths = abs(round(mult * 1000.0).toInt())
+          if (thousandths % 10 == 0) "%+.2f/yd".format(mult) else "%+.3f/yd".format(mult)
+        }
+        lower.contains("reception") || lower.contains("catch") -> "%+.2f/rec".format(mult)
+        lower == "rushes" || lower.contains("rushing attempt") || lower.contains("carries") -> "%+.2f/rush".format(mult)
+        lower.contains("2-pt") || lower.contains("2pt") || lower.contains("two-point") || lower.contains("2 pointer") ->
+          "%+.1f/2PT".format(mult)
+        Regex("""\btd(?:s)?\b""").containsMatchIn(lower) || lower.contains("touchdown") -> "%+.1f/TD".format(mult)
+        else -> "%+.2f ea".format(mult)
+      }
+    }
+    if (form.contains('/')) {
+      val slashIdx = form.indexOf('/')
+      val ppuStr = form.substring(0, slashIdx).trim().ifEmpty { "1" }
+      val unitStr = form.substring(slashIdx + 1).trim().ifEmpty { "1" }
+      val hasUnitDot = '.' in unitStr
+      if (!hasUnitDot && lower.contains("yard")) {
+        return "$ppuStr/$unitStr yds"
+      }
+    }
+    return ""
   }
 
   private fun evaluateSingleValue(rule: MflCompiledScoringRule, rawVal: String): Double? {
