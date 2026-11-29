@@ -1490,8 +1490,7 @@ class GameDayCoordinator(
     if (currentState.settings.operatingMode == OperatingMode.MFL_AND_NFL_LIVE && currentState.leagues.isNotEmpty()) {
       val cookie = storage.loadMflUserCookie()
       val updatedSnapshots = currentState.leagueSnapshots.toMutableMap()
-      var updatedConfigs = currentState.leagues
-      var configsChanged = false
+      val syncedLeagueMetaById = HashMap<String, LeagueConfig>()
 
       for (rawLeagueCfg in currentState.leagues) {
         if (!canEmitForCycle(cycleGen)) return
@@ -1516,15 +1515,13 @@ class GameDayCoordinator(
               leagueCfg.starterCount != meta.starterCount ||
               (meta.positionLimits.isNotEmpty() && leagueCfg.positionLimits != meta.positionLimits)
             ) {
-              val syncedCfg = leagueCfg.copy(
+              leagueCfg = leagueCfg.copy(
                 isBestBall = meta.isBestBall,
                 precision = meta.precision,
                 starterCount = meta.starterCount,
                 positionLimits = if (meta.positionLimits.isNotEmpty()) meta.positionLimits else leagueCfg.positionLimits
               )
-              leagueCfg = syncedCfg
-              updatedConfigs = updatedConfigs.map { if (it.leagueId == syncedCfg.leagueId) syncedCfg else it }
-              configsChanged = true
+              syncedLeagueMetaById[leagueCfg.leagueId] = leagueCfg
             }
           }
 
@@ -1678,19 +1675,53 @@ class GameDayCoordinator(
       }
 
       if (!canEmitForCycle(cycleGen)) return
-      if (configsChanged && _uiState.value.settings.operatingMode != OperatingMode.DEMO_SIMULATOR) {
-        storage.saveLeagues(updatedConfigs)
-      }
-      val exposures = BestBallAndPaceCalculator.buildCrossLeagueExposure(
-        snapshots = updatedSnapshots.values,
-        playersDb = _uiState.value.playersDb
-      )
-      _uiState.update {
-        it.copy(
-          leagues = if (configsChanged) updatedConfigs else it.leagues,
-          leagueSnapshots = updatedSnapshots,
+      var didMergeLeagueMeta = false
+      _uiState.update { latest ->
+        var localChanged = false
+        val mergedLeagues = if (syncedLeagueMetaById.isNotEmpty()) {
+          latest.leagues.map { cfg ->
+            val meta = syncedLeagueMetaById[cfg.leagueId] ?: return@map cfg
+            val nextPosLimits = if (meta.positionLimits.isNotEmpty()) meta.positionLimits else cfg.positionLimits
+            if (
+              cfg.isBestBall != meta.isBestBall ||
+              cfg.precision != meta.precision ||
+              cfg.starterCount != meta.starterCount ||
+              cfg.positionLimits != nextPosLimits
+            ) {
+              localChanged = true
+              cfg.copy(
+                isBestBall = meta.isBestBall,
+                precision = meta.precision,
+                starterCount = meta.starterCount,
+                positionLimits = nextPosLimits
+              )
+            } else {
+              cfg
+            }
+          }
+        } else {
+          latest.leagues
+        }
+        didMergeLeagueMeta = localChanged
+        val activeIds = mergedLeagues.map { it.leagueId }.toSet()
+        val mergedSnapshots = LinkedHashMap<String, LeagueLiveSnapshot>(latest.leagueSnapshots)
+        for ((lid, snap) in updatedSnapshots) {
+          if (lid in activeIds) {
+            mergedSnapshots[lid] = snap
+          }
+        }
+        val exposures = BestBallAndPaceCalculator.buildCrossLeagueExposure(
+          snapshots = mergedSnapshots.values,
+          playersDb = latest.playersDb
+        )
+        latest.copy(
+          leagues = mergedLeagues,
+          leagueSnapshots = mergedSnapshots,
           crossLeagueExposures = exposures
         )
+      }
+      if (didMergeLeagueMeta && _uiState.value.settings.operatingMode != OperatingMode.DEMO_SIMULATOR) {
+        storage.saveLeagues(_uiState.value.leagues)
       }
     }
 

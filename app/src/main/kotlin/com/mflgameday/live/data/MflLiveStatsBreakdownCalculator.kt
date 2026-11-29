@@ -492,16 +492,22 @@ object MflLiveStatsBreakdownCalculator {
       val summaryRawSum = summaryLines.sumOf { it.points }
       val summaryOfficial = summaryEntry?.displayedScore ?: roundToPrecision(summaryRawSum, precision)
 
-      if (usedCachedLiveStats && rules != null && liveStats != null && abs(p.score) > 0.001) {
+      val hasAnyScoreSignal = abs(p.score) > 0.001 || abs(ajaxOfficial) > 0.001 || summaryEntry != null
+      if (usedCachedLiveStats && rules != null && liveStats != null && hasAnyScoreSignal) {
         if (ajaxLines.isEmpty() || abs(ajaxOfficial - p.score) > scoreTolerance) {
-          if (p.score > ajaxOfficial + scoreTolerance) {
+          val confirmedByFreshSummary =
+            summaryEntry != null && ajaxLines.isNotEmpty() && abs(summaryOfficial - ajaxOfficial) <= scoreTolerance
+          if (!confirmedByFreshSummary) {
             hasLaggingCachedStats = true
-            if (summaryLines.isNotEmpty() && abs(summaryOfficial - p.score) <= scoreTolerance) {
-              finalBreakdowns[p.playerId] = summaryLines
-            } else if (ajaxLines.isNotEmpty()) {
-              finalBreakdowns[p.playerId] = ajaxLines
+            val freshScore = if (summaryEntry != null && abs(summaryOfficial - p.score) > scoreTolerance) {
+              summaryOfficial
+            } else {
+              p.score
             }
-            reconciledScoreByPlayer[p.playerId] = p.score
+            if (summaryLines.isNotEmpty() && abs(summaryOfficial - freshScore) <= scoreTolerance) {
+              finalBreakdowns[p.playerId] = summaryLines
+            }
+            reconciledScoreByPlayer[p.playerId] = freshScore
             continue
           }
         }
@@ -606,14 +612,14 @@ object MflLiveStatsBreakdownCalculator {
               orig.isStarter != upd.isStarter || abs(orig.score - upd.score) > 0.0005
             }
 
+            val originalStarterSum = franchise.players.filter { it.isStarter }.sumOf { it.score }
             val teamAdjustment = if (rules != null) {
               (rules.homeFieldAdvantages[franchise.franchiseId] ?: 0.0) +
                 (rules.franchiseAdjustments[franchise.franchiseId] ?: 0.0)
-            } else if (!anyPlayerChanged) {
-              val originalStarterSum = franchise.players.filter { it.isStarter }.sumOf { it.score }
-              franchise.score - originalStarterSum
-            } else {
+            } else if (abs(franchise.score) <= 0.001 && originalStarterSum > scoreTolerance) {
               0.0
+            } else {
+              franchise.score - originalStarterSum
             }
 
             val reconciledStarterSum = finalPlayers.filter { it.isStarter }.sumOf { it.score }

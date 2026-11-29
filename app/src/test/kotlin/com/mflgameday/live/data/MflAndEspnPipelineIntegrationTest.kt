@@ -1254,4 +1254,113 @@ class MflAndEspnPipelineIntegrationTest {
       server.shutdown()
     }
   }
+
+  @Test
+  fun mflReconcileLiveScoring_handlesDownwardCachedStatsDropAndSummaryOnlyFranchiseAdjustment() {
+    val config = LeagueConfig(
+      leagueId = "10479",
+      leagueName = "Wyoming Valley Conference",
+      year = 2026,
+      franchiseId = "0001",
+      franchiseName = "Home Squad",
+      baseUrl = "https://www43.myfantasyleague.com",
+      isBestBall = false,
+      precision = 2
+    )
+    val ajaxRules = MflLiveStatsBreakdownCalculator.parseAjaxLeagueRules(
+      """
+      <script type="text/javascript">
+      var precision = 2;
+      var ls_cat_desc = { 'PY' : "Passing Yards", 'IN' : "Interceptions" };
+      ls_player["15237"] = new LSPlayer("15237","Lawrence, Trevor", "QB", "JAC", "QB");
+      function score_player(pid,ppos) {
+        var points = 0;
+        var val = undefined;
+        if(/QB/.test(ppos) && ls_stats[pid] != undefined) {
+          val = ls_stats[pid]["PY"]; points += ls_get_points("PY", val, "0", "999", "*0.05", "");
+          val = ls_stats[pid]["IN"]; points += ls_get_points("IN", val, "0", "99", "*-2", "");
+        }
+        return(points);
+      }
+      </script>
+      """.trimIndent()
+    )
+    // Cached live_stats before interception: 200 PY = 10.00 pts
+    val staleCachedStats = MflLiveStatsBreakdownCalculator.parseLiveWeekStats("DATE|1795980800|Now\n15237|PY 200\n")
+    // Fresh export + fresh summary after interception: 10.00 - 2.00 = 8.00 pts
+    val postIntMatchups = listOf(
+      RawMflMatchup(
+        franchises = listOf(
+          RawMflFranchiseLive(
+            franchiseId = "0001",
+            score = 11.00, // 8.00 starter + 3.00 HFA
+            isHome = true,
+            playersCurrentlyPlaying = 1,
+            playersYetToPlay = 0,
+            gameSecondsRemaining = 1200,
+            players = listOf(
+              RawMflPlayerScore("15237", score = 8.00, isStarter = true, gameSecondsRemaining = 1200)
+            )
+          )
+        )
+      )
+    )
+    val postIntSummary = ScoringBreakdownParser.parseWithScores(
+      """<td class="points" id="points_15237"><a title='&bull;10.00 pts for 200 Passing Yards &#xA;&bull;-2.00 pts for 1 Interceptions &#xA;'>8.00</a></td>"""
+    )
+    val downwardCached = MflLiveStatsBreakdownCalculator.reconcileLiveMatchups(
+      config = config,
+      rawMatchups = postIntMatchups,
+      playersDb = emptyMap(),
+      summaryParsed = postIntSummary,
+      rules = ajaxRules,
+      liveStats = staleCachedStats,
+      usedCachedLiveStats = true
+    )
+    assertTrue("Downward score drop must flag cached live_stats as stale", downwardCached.hasLaggingCachedStats)
+    assertEquals(
+      "Must keep fresh post-INT 8.00 score instead of overwriting with stale cached 10.00",
+      8.00,
+      downwardCached.matchups[0].franchises[0].players[0].score,
+      0.001
+    )
+    assertEquals(2, downwardCached.breakdowns["15237"].orEmpty().size)
+
+    // Summary-only reconciliation (rules == null) must preserve +3.00 HFA adjustment when starter updates 10 -> 14 (team 13 -> 17)
+    val preTdWithHfa = listOf(
+      RawMflMatchup(
+        franchises = listOf(
+          RawMflFranchiseLive(
+            franchiseId = "0001",
+            score = 13.00, // 10.00 starter + 3.00 HFA
+            isHome = true,
+            playersCurrentlyPlaying = 1,
+            playersYetToPlay = 0,
+            gameSecondsRemaining = 900,
+            players = listOf(
+              RawMflPlayerScore("15237", score = 10.00, isStarter = true, gameSecondsRemaining = 900)
+            )
+          )
+        )
+      )
+    )
+    val updatedSummary = ScoringBreakdownParser.parseWithScores(
+      """<td class="points" id="points_15237"><a title='&bull;10.00 pts for 200 Passing Yards &#xA;&bull;4.00 pts for 1 Passing TDs &#xA;'>14.00</a></td>"""
+    )
+    val summaryOnly = MflLiveStatsBreakdownCalculator.reconcileLiveMatchups(
+      config = config,
+      rawMatchups = preTdWithHfa,
+      playersDb = emptyMap(),
+      summaryParsed = updatedSummary,
+      rules = null,
+      liveStats = null
+    )
+    assertEquals(14.00, summaryOnly.matchups[0].franchises[0].players[0].score, 0.001)
+    assertEquals(
+      "Summary-only reconciliation must preserve +3.00 HFA adjustment (14.00 + 3.00 = 17.00)",
+      17.00,
+      summaryOnly.matchups[0].franchises[0].score,
+      0.001
+    )
+  }
 }
