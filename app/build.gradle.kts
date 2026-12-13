@@ -165,7 +165,6 @@ dependencies {
   implementation(libs.firebase.analytics)
   implementation(libs.androidx.fragment)
 
-  // Google Play In-App Updates & In-App Reviews (strictly scoped to playStore flavor; Direct APK stays Play-Core-free)
+  // Google Play In-App Updates (strictly scoped to playStore flavor; Direct APK stays Play-Core-free)
   add("playStoreImplementation", libs.play.app.update.ktx)
-  add("playStoreImplementation", libs.play.review.ktx)
 }

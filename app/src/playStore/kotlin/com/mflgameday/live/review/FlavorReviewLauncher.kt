@@ -4,52 +4,39 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.ComponentActivity
-import com.google.android.play.core.review.ReviewManagerFactory
 
 object FlavorReviewLauncherFactory {
-  fun create(context: Context): FlavorReviewLauncher = PlayStoreReviewLauncher(context.applicationContext)
+  fun create(context: Context): FlavorReviewLauncher = PlayStoreReviewLauncher()
 }
 
-private class PlayStoreReviewLauncher(
-  private val appContext: Context
-) : FlavorReviewLauncher {
+/**
+ * Per Google Play's official In-App Review Quota guidance
+ * (https://developer.android.com/guide/playcore/in-app-review#quotas), explicit call-to-action
+ * buttons ("Rate App" in the banner and "Rate on Google Play" in Settings) MUST redirect directly
+ * to the Play Store listing rather than invoking `ReviewManager.launchReviewFlow`, which silently
+ * no-ops when Play's opaque quota is exhausted.
+ */
+private class PlayStoreReviewLauncher : FlavorReviewLauncher {
 
-  override fun launchRateApp(activity: ComponentActivity, fromSettings: Boolean) {
-    if (fromSettings) {
-      // Explicit user tap inside Settings -> Help & Sync always opens the store listing directly
-      // so Google Play's background In-App Review quota never swallows a manual button press.
-      openPlayStoreListing(activity)
-      return
-    }
-    runCatching {
-      val manager = ReviewManagerFactory.create(appContext)
-      manager.requestReviewFlow()
-        .addOnSuccessListener { reviewInfo ->
-          if (!activity.isFinishing && !activity.isDestroyed) {
-            manager.launchReviewFlow(activity, reviewInfo)
-          }
-        }
-        .addOnFailureListener {
-          openPlayStoreListing(activity)
-        }
-    }.onFailure {
-      openPlayStoreListing(activity)
-    }
+  override fun launchRateApp(activity: ComponentActivity, fromSettings: Boolean): Boolean {
+    return openPlayStoreListing(activity)
   }
 
-  private fun openPlayStoreListing(activity: ComponentActivity) {
+  private fun openPlayStoreListing(activity: ComponentActivity): Boolean {
     val pkg = activity.packageName
     val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")).apply {
       addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
     }
-    runCatching {
+    return runCatching {
       activity.startActivity(marketIntent)
-    }.onFailure {
+      true
+    }.getOrElse {
       runCatching {
         activity.startActivity(
           Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$pkg"))
         )
-      }
+        true
+      }.getOrDefault(false)
     }
   }
 }

@@ -74,7 +74,7 @@ MFL-GameDay-Android-app/
 │       │   │       │   └── InAppUpdatePolicy.kt      # Pure priority (0..3 Flexible / 4..5 Immediate) & 7d snooze policy
 │       │   └── res/                                  # Adaptive vector football/soundwave icon, strings, XML rules
 │       ├── direct/kotlin/com/mflgameday/live/        # Direct Pro APK 30m release notifier & Play-Core-free review launcher
-│       ├── playStore/                                # Google Play flavor overrides (AndroidManifest.xml, network_security_config.xml, Play Core Update & Review)
+│       ├── playStore/                                # Google Play flavor overrides (AndroidManifest.xml, network_security_config.xml, Play Core AppUpdateManager & Store Listing Review)
 │       ├── test/kotlin/com/mflgameday/live/
 │       │   ├── data/ClayPackAndPositionsTest.kt          # 25-position MFL taxonomy & MockWebServer ETag delta manifest tests
 │       │   ├── data/MflAndEspnPipelineIntegrationTest.kt # MockWebServer MFL + ESPN + HTML breakdown pipeline tests

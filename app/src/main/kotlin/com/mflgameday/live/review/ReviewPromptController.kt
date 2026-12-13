@@ -16,7 +16,7 @@ data class ReviewPromptState(
 )
 
 interface FlavorReviewLauncher {
-  fun launchRateApp(activity: ComponentActivity, fromSettings: Boolean)
+  fun launchRateApp(activity: ComponentActivity, fromSettings: Boolean): Boolean
 }
 
 class ReviewPromptController(context: Context) {
@@ -35,8 +35,10 @@ class ReviewPromptController(context: Context) {
   )
 
   fun onRateAppTapped(activity: ComponentActivity, fromSettings: Boolean = false) {
-    markCompleted("rate_tapped", fromSettings)
-    launcher.launchRateApp(activity, fromSettings = fromSettings)
+    val launched = launcher.launchRateApp(activity, fromSettings = fromSettings)
+    if (launched) {
+      markCompleted("rate_tapped", fromSettings)
+    }
   }
 
   fun onSendFeedbackTapped(context: Context, fromSettings: Boolean = false) {

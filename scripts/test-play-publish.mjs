@@ -15,6 +15,7 @@ import {
   evaluateSmokeGate,
   evaluateTelemetryAuditHealth,
   parseArgs,
+  summarizeBigQueryGa4Export,
   summarizeCrashlyticsEditionReports,
   summarizeGa4PropertyReports,
   summarizeGithubReleaseDownloads,
@@ -462,16 +463,56 @@ async function runTests() {
     byEvent: { status: 200, rows: [] }
   });
   assert.equal(ga4Ok.available, true);
-  assert.equal(
-    evaluateTelemetryAuditHealth({
-      googlePlay: { available: true },
-      githubDirectReleases: { available: true },
-      firebaseCrashlytics: { available: true },
-      bigQuerySandbox: { available: true },
-      googleAnalytics4: ga4Ok
-    }).exitCode,
-    0
-  );
+  const bqNoDataset = summarizeBigQueryGa4Export({ datasetIds: ['firebase_crashlytics'], queryAttempted: false });
+  assert.equal(bqNoDataset.available, false);
+  assert.equal(bqNoDataset.exportStatus, 'EXPORT_PENDING_NOT_VERIFIED');
+
+  const bqMissingTable = summarizeBigQueryGa4Export({
+    datasetIds: ['firebase_crashlytics', 'analytics_569551036'],
+    queryAttempted: true,
+    queryOk: false,
+    queryStatus: 404,
+    queryJson: { error: { message: 'Not found: Table motisko-gameday-play-api:analytics_569551036.events_*' } }
+  });
+  assert.equal(bqMissingTable.available, false);
+  assert.equal(bqMissingTable.exportStatus, 'EXPORT_PENDING_NOT_VERIFIED');
+
+  const healthPendingExport = evaluateTelemetryAuditHealth({
+    googlePlay: { available: true },
+    githubDirectReleases: { available: true },
+    firebaseCrashlytics: { available: true },
+    bigQuerySandbox: bqNoDataset,
+    googleAnalytics4: ga4Ok
+  });
+  assert.equal(healthPendingExport.status, 'EXPORT_PENDING_NOT_VERIFIED');
+  assert.deepEqual(healthPendingExport.pendingSources, ['bigQuerySandbox']);
+  assert.deepEqual(healthPendingExport.degradedSources, []);
+  assert.equal(healthPendingExport.exitCode, 1);
+
+  const bqVerified = summarizeBigQueryGa4Export({
+    datasetIds: ['firebase_crashlytics', 'analytics_569551036'],
+    queryAttempted: true,
+    queryOk: true,
+    queryStatus: 200,
+    queryJson: {
+      jobComplete: true,
+      schema: { fields: [{ name: 'package_name' }, { name: 'sessions' }] },
+      rows: [{ f: [{ v: 'com.motiskoventures.gameday' }, { v: '51' }] }]
+    }
+  });
+  assert.equal(bqVerified.available, true);
+  assert.equal(bqVerified.exportStatus, 'VERIFIED');
+  assert.equal(bqVerified.ga4BigQueryBreakdown[0].sessions, '51');
+
+  const healthAllVerified = evaluateTelemetryAuditHealth({
+    googlePlay: { available: true },
+    githubDirectReleases: { available: true },
+    firebaseCrashlytics: { available: true },
+    bigQuerySandbox: bqVerified,
+    googleAnalytics4: ga4Ok
+  });
+  assert.equal(healthAllVerified.status, 'OK');
+  assert.equal(healthAllVerified.exitCode, 0);
 
   // 7. Keyless CI & Local AAB structure + embedded R8 proguard.map check (plus RSA-2048 cert when signed locally)
   const localAab = path.join(REPO_ROOT, 'app', 'build', 'outputs', 'bundle', 'playStoreRelease', 'app-playStore-release.aab');

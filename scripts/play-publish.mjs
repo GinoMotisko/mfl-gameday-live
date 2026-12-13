@@ -694,15 +694,31 @@ export function evaluateTelemetryAuditHealth({
   googleAnalytics4
 }) {
   const degradedSources = [];
+  const pendingSources = [];
   if (!googlePlay?.available) degradedSources.push('googlePlay');
   if (!githubDirectReleases?.available) degradedSources.push('githubDirectReleases');
   if (!firebaseCrashlytics?.available) degradedSources.push('firebaseCrashlytics');
-  if (!bigQuerySandbox?.available) degradedSources.push('bigQuerySandbox');
+  if (!bigQuerySandbox?.available) {
+    if (bigQuerySandbox?.exportStatus === 'EXPORT_PENDING_NOT_VERIFIED') {
+      pendingSources.push('bigQuerySandbox');
+    } else {
+      degradedSources.push('bigQuerySandbox');
+    }
+  }
   if (!googleAnalytics4?.available) degradedSources.push('googleAnalytics4');
+
+  const status =
+    degradedSources.length > 0
+      ? 'DEGRADED'
+      : pendingSources.length > 0
+        ? 'EXPORT_PENDING_NOT_VERIFIED'
+        : 'OK';
+
   return {
-    status: degradedSources.length === 0 ? 'OK' : 'DEGRADED',
+    status,
     degradedSources,
-    exitCode: degradedSources.length === 0 ? 0 : 1
+    pendingSources,
+    exitCode: status === 'OK' ? 0 : 1
   };
 }
 
@@ -799,6 +815,79 @@ export function buildGa4BigQuerySummaryRequest({ projectId = FIREBASE_PROJECT_ID
   };
 }
 
+export function summarizeBigQueryGa4Export({
+  datasetIds = [],
+  queryAttempted = false,
+  queryOk = false,
+  queryStatus = null,
+  queryJson = null,
+  queryError = null
+} = {}) {
+  const gaDataset = datasetIds.find((id) => /^analytics_[0-9]+$/.test(id));
+  if (!gaDataset) {
+    return {
+      available: false,
+      exportStatus: 'EXPORT_PENDING_NOT_VERIFIED',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: null,
+      note: 'Export pending / not verified: BigQuery GA4 daily export linked in Firebase; dataset analytics_569551036 materializes on first overnight UTC export.'
+    };
+  }
+  if (!queryAttempted) {
+    return {
+      available: false,
+      exportStatus: 'EXPORT_PENDING_NOT_VERIFIED',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: null,
+      note: 'Export pending / not verified: BigQuery GA4 query not executed.'
+    };
+  }
+  if (queryError) {
+    return {
+      available: false,
+      exportStatus: 'ERROR',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: null,
+      status: queryStatus,
+      error: queryError
+    };
+  }
+  const errMsg = String(queryJson?.error?.message || '');
+  if (queryOk && queryJson?.jobComplete !== false) {
+    const cols = (queryJson?.schema?.fields || []).map((f) => f.name);
+    const rows = (queryJson?.rows || []).map((r) => {
+      const obj = {};
+      (r.f || []).forEach((cell, i) => {
+        obj[cols[i] || `col_${i}`] = cell.v;
+      });
+      return obj;
+    });
+    return {
+      available: true,
+      exportStatus: 'VERIFIED',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: rows
+    };
+  }
+  if (/not found|does not match any table/i.test(errMsg)) {
+    return {
+      available: false,
+      exportStatus: 'EXPORT_PENDING_NOT_VERIFIED',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: null,
+      note: 'Export pending / not verified: BigQuery GA4 dataset exists, waiting on first overnight UTC events_YYYYMMDD table.'
+    };
+  }
+  return {
+    available: false,
+    exportStatus: 'ERROR',
+    linkedDatasets: datasetIds,
+    ga4BigQueryBreakdown: null,
+    status: queryStatus,
+    error: errMsg || (queryOk ? 'BigQuery query timed out before completion' : `BigQuery query HTTP ${queryStatus}`)
+  };
+}
+
 async function queryBigQueryDatasetsAndGa4Summary(gcloudToken, { startIso, endIso }) {
   const headers = {
     Authorization: `Bearer ${gcloudToken}`,
@@ -812,75 +901,55 @@ async function queryBigQueryDatasetsAndGa4Summary(gcloudToken, { startIso, endIs
       { headers: { Authorization: `Bearer ${gcloudToken}`, 'x-goog-user-project': FIREBASE_PROJECT_ID } }
     );
   } catch (e) {
-    return { available: false, status: null, error: e.message };
+    return { available: false, exportStatus: 'ERROR', status: null, error: e.message };
   }
   const dsJson = await dsRes.json().catch(() => null);
   if (!dsRes.ok) {
     return {
       available: false,
+      exportStatus: 'ERROR',
       status: dsRes.status,
       error: dsJson?.error?.message || `BigQuery datasets query failed (HTTP ${dsRes.status})`
     };
   }
   const datasetIds = (dsJson?.datasets || []).map((d) => d.datasetReference?.datasetId).filter(Boolean);
   const gaDataset = datasetIds.find((id) => /^analytics_[0-9]+$/.test(id));
-  let ga4BigQueryBreakdown = null;
-  let bqQueryAvailable = true;
-
-  if (gaDataset) {
-    const queryPayload = buildGa4BigQuerySummaryRequest({
-      projectId: FIREBASE_PROJECT_ID,
-      datasetId: gaDataset,
-      startIso,
-      endIso
-    });
-    try {
-      const qRes = await fetch(
-        `https://bigquery.googleapis.com/bigquery/v2/projects/${FIREBASE_PROJECT_ID}/queries`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(queryPayload)
-        }
-      );
-      const qJson = await qRes.json().catch(() => null);
-      const errMsg = String(qJson?.error?.message || '');
-      if (qRes.ok && qJson?.jobComplete !== false) {
-        const cols = (qJson?.schema?.fields || []).map((f) => f.name);
-        ga4BigQueryBreakdown = (qJson?.rows || []).map((r) => {
-          const obj = {};
-          (r.f || []).forEach((cell, i) => {
-            obj[cols[i] || `col_${i}`] = cell.v;
-          });
-          return obj;
-        });
-      } else if (/not found|does not match any table/i.test(errMsg)) {
-        ga4BigQueryBreakdown = {
-          note: 'BigQuery GA4 daily export linked; first events_YYYYMMDD table populates on overnight UTC export.'
-        };
-      } else {
-        bqQueryAvailable = false;
-        ga4BigQueryBreakdown = {
-          available: false,
-          status: qRes.status,
-          error: errMsg || (qRes.ok ? 'BigQuery query timed out before completion' : `BigQuery query HTTP ${qRes.status}`)
-        };
-      }
-    } catch (e) {
-      bqQueryAvailable = false;
-      ga4BigQueryBreakdown = { available: false, status: null, error: e.message };
-    }
-  } else {
-    ga4BigQueryBreakdown = {
-      note: 'BigQuery GA4 daily export linked in Firebase; dataset analytics_569551036 materializes on first overnight UTC export.'
-    };
+  if (!gaDataset) {
+    return summarizeBigQueryGa4Export({ datasetIds, queryAttempted: false });
   }
 
-  return {
-    available: bqQueryAvailable,
-    linkedDatasets: datasetIds,
-    ga4BigQueryBreakdown
-  };
+  const queryPayload = buildGa4BigQuerySummaryRequest({
+    projectId: FIREBASE_PROJECT_ID,
+    datasetId: gaDataset,
+    startIso,
+    endIso
+  });
+  try {
+    const qRes = await fetch(
+      `https://bigquery.googleapis.com/bigquery/v2/projects/${FIREBASE_PROJECT_ID}/queries`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(queryPayload)
+      }
+    );
+    const qJson = await qRes.json().catch(() => null);
+    return summarizeBigQueryGa4Export({
+      datasetIds,
+      queryAttempted: true,
+      queryOk: qRes.ok,
+      queryStatus: qRes.status,
+      queryJson: qJson
+    });
+  } catch (e) {
+    return summarizeBigQueryGa4Export({
+      datasetIds,
+      queryAttempted: true,
+      queryOk: false,
+      queryStatus: null,
+      queryError: e.message
+    });
+  }
 }
 
 async function cmdTelemetry(flags) {
@@ -986,6 +1055,7 @@ async function cmdTelemetry(flags) {
       {
         status: health.status,
         degradedSources: health.degradedSources,
+        pendingSources: health.pendingSources,
         window: { days, startIso, endIso },
         googlePlay,
         githubDirectReleases,
