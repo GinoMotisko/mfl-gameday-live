@@ -124,6 +124,38 @@ enum class LiveFieldSituation {
 }
 
 @Serializable
+enum class DriveSegmentKind {
+  RUN,
+  PASS,
+  INCOMPLETE,
+  LOSS_OR_PENALTY
+}
+
+@Serializable
+data class DriveTrailSegment(
+  val fromProgress: Float,
+  val toProgress: Float,
+  val kind: DriveSegmentKind,
+  val yards: Int = 0
+)
+
+@Serializable
+data class DriveTrailSnapshot(
+  val teamEspnId: String? = null,
+  val originText: String = "",
+  val originProgressFraction: Float? = null,
+  val description: String = "",
+  val segments: List<DriveTrailSegment> = emptyList()
+) {
+  val originYardNumber: Int?
+    get() {
+      val trimmed = originText.trim()
+      if (trimmed == "50") return 50
+      return trimmed.substringAfterLast(' ', "").toIntOrNull()?.takeIf { it in 1..50 }
+    }
+}
+
+@Serializable
 data class NflSide(
   val espnId: String,
   val team: NflTeam,
@@ -158,7 +190,8 @@ data class NflGameState(
   val lastPlayText: String = "",
   val kickoffEpochMillis: Long? = null,
   val venue: String = "",
-  val broadcast: String = ""
+  val broadcast: String = "",
+  val currentDrive: DriveTrailSnapshot? = null
 ) {
   val teams: List<NflTeam>
     get() = listOf(away.team, home.team)
@@ -204,16 +237,27 @@ data class NflGameState(
         return ((100 - yds) / 100f).coerceIn(0.80f, 0.99f)
       }
       val text = possessionText.trim()
+      return parseProgressForPossessionSpot(text, possessionTeam)
+    }
+
+  companion object {
+    /**
+     * Converts an ESPN field spot string (e.g. `"BUF 13"`, `"KC 38"`, `"50"`) into `[0.01f..0.99f]`
+     * progress from `possTeam`'s own goal line (`0f`) toward the opponent's goal line (`1f`).
+     */
+    fun parseProgressForPossessionSpot(spotText: String, possTeam: NflTeam?): Float? {
+      val text = spotText.trim()
       if (text.isEmpty()) return null
       if (text == "50") return 0.5f
-      val parts = text.split(" ")
+      val parts = text.split(Regex("""\s+"""))
       if (parts.size != 2) return null
       val sideTeam = NflTeam.fromEspn(parts[0])
       val yd = parts[1].toIntOrNull()?.coerceIn(1, 49) ?: return null
-      val possTeam = possessionTeam ?: return null
-      val yardsFromOwnGoal = if (sideTeam == possTeam) yd else (100 - yd)
-      return (yardsFromOwnGoal / 100f).coerceIn(0.02f, 0.99f)
+      val team = possTeam ?: return null
+      val yardsFromOwnGoal = if (sideTeam == team) yd else (100 - yd)
+      return (yardsFromOwnGoal / 100f).coerceIn(0.01f, 0.99f)
     }
+  }
 
   private fun parseOwnSideKickoffSpotFraction(): Float? {
     val text = possessionText.trim()

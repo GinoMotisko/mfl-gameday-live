@@ -40,8 +40,11 @@ MFL-GameDay-Android-app/
 │       │   │   │   └── PlaySpeechFormatter.kt        # Natural broadcast play-by-play speech generator
 │       │   │   ├── model/
 │       │   │   │   ├── FantasyModels.kt              # LeagueConfig, FantasyMatchup, PlayerLiveScore, ScoringBreakdownFormatter
-│       │   │   │   ├── NflModels.kt                  # NflTeam, NflGameState, LiveFieldSituationResolver (PAT/Kickoff), GameEvent
+│       │   │   │   ├── NflModels.kt                  # NflTeam, NflGameState, DriveTrailSnapshot, LiveFieldSituationResolver, GameEvent
 │       │   │   │   └── SettingsModels.kt             # AppThemePreset (Auto Dark/Light + 5 themes), VoicePersona, GameDaySettings
+│       │   │   ├── review/
+│       │   │   │   ├── InAppReviewPolicy.kt          # Pure Play-compliant non-gating engagement, speech & 45d snooze policy
+│       │   │   │   └── ReviewPromptController.kt     # Side-by-side Rate App + Send Feedback persistence & Firebase event tracking
 │       │   │   ├── service/
 │       │   │   │   ├── GameDayCoordinator.kt         # Application-scoped reactive polling, ~300ms ESPN voice dispatch & auto-standby
 │       │   │   │   ├── GameDayLiveService.kt         # MediaSession + WifiLock Foreground Service, PregameWakeReceiver & shade controls
@@ -49,7 +52,7 @@ MFL-GameDay-Android-app/
 │       │   │   └── ui/
 │       │   │       ├── GameDayAppShell.kt            # Responsive NavBar / NavRail / 3-Pane shell + Top Header Booth Pill
 │       │   │       ├── components/
-│       │   │       │   ├── BroadcastComponents.kt    # 3D clay avatars, 5-state rings, GooglePinnedLinearField (+ Kickoff Tee/Arc)
+│       │   │       │   ├── BroadcastComponents.kt    # 3D clay avatars, 5-state rings, 2.5D Y-post + Drive Trail field & Down/Distance strip
 │       │   │       │   ├── ClayMascotResources.kt    # R8-safe 32 clay mascot & 6 clay base-layer drawable registry
 │       │   │       │   └── QuickTourDialog.kt        # 4-step interactive first-open wizard with live commentator audition
 │       │   │       ├── screens/
@@ -70,8 +73,8 @@ MFL-GameDay-Android-app/
 │       │   │       │   ├── AppUpdateController.kt    # Lifecycle-safe update banner & action contract
 │       │   │       │   └── InAppUpdatePolicy.kt      # Pure priority (0..3 Flexible / 4..5 Immediate) & 7d snooze policy
 │       │   └── res/                                  # Adaptive vector football/soundwave icon, strings, XML rules
-│       ├── direct/kotlin/com/mflgameday/live/update/ # Direct Pro APK 30m release notifier (Play-excluded)
-│       ├── playStore/                                # Google Play flavor overrides (AndroidManifest.xml, network_security_config.xml, Play Core AppUpdateManager)
+│       ├── direct/kotlin/com/mflgameday/live/        # Direct Pro APK 30m release notifier & Play-Core-free review launcher
+│       ├── playStore/                                # Google Play flavor overrides (AndroidManifest.xml, network_security_config.xml, Play Core AppUpdateManager & Store Listing Review)
 │       ├── test/kotlin/com/mflgameday/live/
 │       │   ├── data/ClayPackAndPositionsTest.kt          # 25-position MFL taxonomy & MockWebServer ETag delta manifest tests
 │       │   ├── data/MflAndEspnPipelineIntegrationTest.kt # MockWebServer MFL + ESPN + HTML breakdown pipeline tests
@@ -96,7 +99,7 @@ MFL-GameDay-Android-app/
 │   ├── verify.cmd                       # Single Windows verification entrypoint (+ Play API & release invariant gates)
 │   ├── verify.sh                        # Single Linux/macOS/CI verification entrypoint (parity with verify.cmd)
 │   ├── check-release-invariants.mjs     # Zero-dep CI gate: version/doc lockstep, Play manifest stripping, SHA-pinned CI & AAB/APK checks
-│   ├── play-publish.mjs                 # Zero-dependency Google Play API v3 + Reporting CLI (1Password GameDay vault + DPAPI)
+│   ├── play-publish.mjs                 # Zero-dependency Google Play API v3 + Reporting + Crashlytics/GA4 Telemetry CLI (1Password + DPAPI)
 │   ├── test-play-publish.mjs            # Automated unit tests for 24-bit RGB, AAB SHA-256, review-queue lockout & AppEdit gates
 │   ├── build-play-store-assets.mjs      # Repeatable 24-bit RGB Play Store graphic & screenshot compositor
 │   └── sync-claymation-pack.mjs         # Self-healing MFL starter discovery + 4x4 Gemini clay head batch generator

@@ -1397,8 +1397,29 @@ class GameDayCoordinator(
         if (!canEmitForCycle(cycleGen)) return
         val summaryByEventId = summaries.associateBy { it.eventId }
         val refinedBoardGames = board.games.map { game ->
-          val plays = summaryByEventId[game.id]?.plays
-          if (!plays.isNullOrEmpty()) LiveFieldSituationResolver.refineWithPlayHistory(game, plays) else game
+          val summary = summaryByEventId[game.id]
+          val summaryDrive = summary?.currentDrive
+          val mergedGame = if (
+            summaryDrive != null &&
+            (summaryDrive.teamEspnId == null || summaryDrive.teamEspnId == game.possessionEspnId)
+          ) {
+            val resolvedOriginProg = summaryDrive.originProgressFraction
+              ?: NflGameState.parseProgressForPossessionSpot(summaryDrive.originText, game.possessionTeam)
+              ?: game.currentDrive?.originProgressFraction
+            game.copy(
+              currentDrive = summaryDrive.copy(
+                originText = summaryDrive.originText.ifBlank { game.currentDrive?.originText.orEmpty() },
+                originProgressFraction = resolvedOriginProg,
+                description = summaryDrive.description.ifBlank { game.currentDrive?.description.orEmpty() }
+              )
+            )
+          } else if (summaryDrive != null && summaryDrive.teamEspnId != null && summaryDrive.teamEspnId != game.possessionEspnId) {
+            game.copy(currentDrive = null)
+          } else {
+            game
+          }
+          val plays = summary?.plays
+          if (!plays.isNullOrEmpty()) LiveFieldSituationResolver.refineWithPlayHistory(mergedGame, plays) else mergedGame
         }
         detectedEvents.addAll(
           differ.ingestScoreboard(refinedBoardGames, nowMillis = now, emitFallbackScoreEvents = false)

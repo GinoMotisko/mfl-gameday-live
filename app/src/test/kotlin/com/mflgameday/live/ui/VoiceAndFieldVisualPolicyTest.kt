@@ -2,10 +2,14 @@ package com.mflgameday.live.ui
 
 import com.mflgameday.live.audio.InstalledVoiceDescriptor
 import com.mflgameday.live.audio.VoiceCastingResolver
+import com.mflgameday.live.data.EspnApiClient
 import com.mflgameday.live.data.LenientJson
 import com.mflgameday.live.engine.EventDiffer
 import com.mflgameday.live.model.AnnouncementScope
 import com.mflgameday.live.model.BroadcastPreset
+import com.mflgameday.live.model.DriveSegmentKind
+import com.mflgameday.live.model.DriveTrailSegment
+import com.mflgameday.live.model.DriveTrailSnapshot
 import com.mflgameday.live.model.FantasyPlayer
 import com.mflgameday.live.model.GameDaySettings
 import com.mflgameday.live.model.GamePhase
@@ -241,6 +245,258 @@ class VoiceAndFieldVisualPolicyTest {
 
     // Final game -> null drive geometry
     assertNull(FieldDriveGeometry.fromGame(awayDrive.copy(phase = GamePhase.FINAL)))
+  }
+
+  @Test
+  fun yGoalpostGeometry_pointsCenterStemTowardFiftyOnBothEndsAndFlaresUprightsAwayWithoutTouchingTeamCodes() {
+    val fieldW = 800f
+    val fieldH = 108f
+    val ezW = 78f
+    val density = 2f
+    val fiftyYardX = fieldW / 2f
+
+    val leftGp = FieldDriveGeometry.computeYGoalpost(fieldW, fieldH, ezW, density, isLeftEndzone = true)
+    val rightGp = FieldDriveGeometry.computeYGoalpost(fieldW, fieldH, ezW, density, isLeftEndzone = false)
+
+    // Left Endzone (0..ezW, 50-yd line is to the RIGHT at +X):
+    // outerUprightTipX < crossbarX < stemBaseX < teamLabelCenterX < fiftyYardX
+    assertTrue("Left outer uprights must flare back away from 50-yd line", leftGp.outerUprightTipX < leftGp.crossbarX)
+    assertTrue("Left single ground post must face inward toward 50-yd line", leftGp.stemBaseX > leftGp.crossbarX)
+    assertTrue("Left team label must stay clear of inward ground post", leftGp.teamLabelCenterX > leftGp.stemBaseX + 12f)
+    assertTrue(leftGp.teamLabelCenterX < fiftyYardX)
+
+    // Right Endzone (fieldW-ezW..fieldW, 50-yd line is to the LEFT at -X):
+    // fiftyYardX < teamLabelCenterX < stemBaseX < crossbarX < outerUprightTipX
+    assertTrue("Right outer uprights must flare back away from 50-yd line", rightGp.outerUprightTipX > rightGp.crossbarX)
+    assertTrue("Right single ground post must face inward toward 50-yd line", rightGp.stemBaseX < rightGp.crossbarX)
+    assertTrue("Right team label must stay clear of inward ground post", rightGp.teamLabelCenterX < rightGp.stemBaseX - 12f)
+    assertTrue(rightGp.teamLabelCenterX > fiftyYardX)
+
+    // Exact bilateral symmetry across the 50-yard line
+    assertEquals(leftGp.stemBaseX, fieldW - rightGp.stemBaseX, 0.01f)
+    assertEquals(leftGp.crossbarX, fieldW - rightGp.crossbarX, 0.01f)
+    assertEquals(leftGp.outerUprightTipX, fieldW - rightGp.outerUprightTipX, 0.01f)
+    assertTrue(leftGp.outerTopTipY < leftGp.crossbarTopY)
+    assertTrue(leftGp.outerBottomTipY > leftGp.crossbarBottomY)
+  }
+
+  @Test
+  fun compactPlayerSituationFormatter_formatsDownAndDistanceWithoutRepeatingYardSpot() {
+    val buf = NflSide("2", NflTeam("BUF"), "Buffalo", "Bills", 21)
+    val kc = NflSide("12", NflTeam("KCC"), "Kansas City", "Chiefs", 17)
+
+    // 1. Short downDistanceText ("3rd & 4") + separate possessionText ("KCC 38") -> combines cleanly
+    val shortDownGame = NflGameState(
+      id = "g1",
+      away = buf,
+      home = kc,
+      phase = GamePhase.LIVE,
+      possessionEspnId = "2",
+      downDistanceText = "3rd & 4",
+      possessionText = "KCC 38",
+      yardLine = 38
+    )
+    val shortDrive = FieldDriveGeometry.fromGame(shortDownGame)!!
+    assertEquals("3rd & 4 · KCC 38", FieldDriveGeometry.formatCompactPlayerSituation(shortDrive))
+    assertEquals("BUF ➔ KCC", shortDrive.directionCaption)
+
+    // 2. Full ESPN downDistanceText ("2nd & 6 at DET 38") + matching possessionText ("DET 38") -> never duplicates spot!
+    val fullEspnDownGame = shortDownGame.copy(
+      downDistanceText = "2nd & 6 at KCC 38",
+      possessionText = "KCC 38"
+    )
+    val fullDrive = FieldDriveGeometry.fromGame(fullEspnDownGame)!!
+    assertEquals("2nd & 6 at KCC 38", FieldDriveGeometry.formatCompactPlayerSituation(fullDrive))
+    assertEquals(
+      "DEF · 2nd & 6 at KCC 38",
+      FieldDriveGeometry.formatCompactPlayerSituation(fullDrive, isDefensiveView = true)
+    )
+
+    // 3. PAT / 2-Pt pending state
+    val patDrive = FieldDriveGeometry.fromGame(
+      shortDownGame.copy(fieldSituation = LiveFieldSituation.PAT_PENDING, downDistanceText = "", yardLine = 2)
+    )!!
+    assertEquals("PAT / 2-Pt · Try at KCC 2", FieldDriveGeometry.formatCompactPlayerSituation(patDrive))
+  }
+
+  @Test
+  fun driveTrailParser_andBidirectionalVisualGeometryMapPassesRunsLossesAndSuppressStaleTeamDrives() {
+    val rawSummaryJson = """
+      {
+        "header": { "id": "401873119" },
+        "drives": {
+          "current": {
+            "id": "40187311912",
+            "description": "5 plays, 49 yards, 2:34",
+            "team": { "id": "2", "abbreviation": "BUF" },
+            "start": { "yardLine": 87, "text": "BUF 13" },
+            "plays": [
+              {
+                "id": "p0",
+                "sequenceNumber": "10",
+                "type": { "text": "Kickoff" },
+                "statYardage": 0,
+                "start": { "yardsToEndzone": 65, "team": { "id": "12" } },
+                "end": { "yardsToEndzone": 87, "team": { "id": "2" } }
+              },
+              {
+                "id": "p1",
+                "sequenceNumber": "11",
+                "type": { "text": "Rush" },
+                "statYardage": 5,
+                "start": { "yardsToEndzone": 87, "team": { "id": "2" } },
+                "end": { "yardsToEndzone": 82, "team": { "id": "2" } }
+              },
+              {
+                "id": "p2",
+                "sequenceNumber": "12",
+                "type": { "text": "Pass Reception" },
+                "statYardage": 24,
+                "start": { "yardsToEndzone": 82, "team": { "id": "2" } },
+                "end": { "yardsToEndzone": 58, "team": { "id": "2" } }
+              },
+              {
+                "id": "p3",
+                "sequenceNumber": "13",
+                "type": { "text": "Sack" },
+                "statYardage": -6,
+                "start": { "yardsToEndzone": 58, "team": { "id": "2" } },
+                "end": { "yardsToEndzone": 64, "team": { "id": "2" } }
+              },
+              {
+                "id": "p4",
+                "sequenceNumber": "14",
+                "type": { "text": "Pass Incompletion" },
+                "statYardage": 0,
+                "start": { "yardsToEndzone": 64, "team": { "id": "2" } },
+                "end": { "yardsToEndzone": 64, "team": { "id": "2" } }
+              },
+              {
+                "id": "p5",
+                "sequenceNumber": "15",
+                "type": { "text": "Pass Reception" },
+                "statYardage": 26,
+                "start": { "yardsToEndzone": 64, "team": { "id": "2" } },
+                "end": { "yardsToEndzone": 38, "team": { "id": "2" } }
+              }
+            ]
+          }
+        }
+      }
+    """.trimIndent()
+
+    val rootObj = LenientJson.parser.parseToJsonElement(rawSummaryJson) as kotlinx.serialization.json.JsonObject
+    val summary = EspnApiClient().parseSummary("401873119", rootObj)
+    val trail = summary.currentDrive
+    assertNotNull(trail)
+    assertEquals("2", trail!!.teamEspnId)
+    assertEquals("BUF 13", trail.originText)
+    assertEquals(13, trail.originYardNumber)
+    assertEquals(0.13f, trail.originProgressFraction!!, 0.005f)
+    assertEquals(5, trail.segments.size)
+    assertEquals(DriveSegmentKind.RUN, trail.segments[0].kind)
+    assertEquals(DriveSegmentKind.PASS, trail.segments[1].kind)
+    assertEquals(DriveSegmentKind.LOSS_OR_PENALTY, trail.segments[2].kind)
+    assertEquals(DriveSegmentKind.INCOMPLETE, trail.segments[3].kind)
+    assertEquals(DriveSegmentKind.PASS, trail.segments[4].kind)
+
+    val buf = NflSide("2", NflTeam("BUF"), "Buffalo", "Bills", 21)
+    val kc = NflSide("12", NflTeam("KCC"), "Kansas City", "Chiefs", 17)
+
+    // 1. Away team (BUF) driving Left -> Right
+    val awayGame = NflGameState(
+      id = "401873119",
+      away = buf,
+      home = kc,
+      phase = GamePhase.LIVE,
+      possessionEspnId = "2",
+      downDistanceText = "1st & 10 at KC 38",
+      possessionText = "KC 38",
+      currentDrive = trail
+    )
+    val awayVis = FieldDriveGeometry.fromGame(awayGame)!!
+    assertEquals(0.13f, awayVis.originFractionFromLeft!!, 0.005f)
+    assertEquals("From BUF 13 ➔", awayVis.microOriginCaption)
+    assertEquals(5, awayVis.visualSegments.size)
+    assertEquals(0.18f, awayVis.visualSegments[0].toFractionFromLeft, 0.005f)
+
+    // 2. Home team (BUF as home) driving Right -> Left mirrors coordinates (0.13 progress -> 0.87 from left!)
+    val homeGame = awayGame.copy(
+      away = kc,
+      home = buf,
+      possessionEspnId = "2"
+    )
+    val homeVis = FieldDriveGeometry.fromGame(homeGame)!!
+    assertEquals(0.87f, homeVis.originFractionFromLeft!!, 0.005f)
+    assertEquals("⬅ From BUF 13", homeVis.microOriginCaption)
+    assertEquals(0.82f, homeVis.visualSegments[0].toFractionFromLeft, 0.005f)
+
+    // 3. Possession flipped to KC ("12") before summary refreshed -> suppresses stale BUF ("2") drive trail!
+    val flippedVis = FieldDriveGeometry.fromGame(awayGame.copy(possessionEspnId = "12", possessionText = "KC 25"))!!
+    assertNull(flippedVis.originFractionFromLeft)
+    assertTrue(flippedVis.visualSegments.isEmpty())
+
+    // 4. Scoreboard post-punt commercial break where possession flipped to KC ("12") while lastPlay.drive still belongs to BUF ("2")
+    val postPuntScoreboardJson = """
+      {
+        "events": [
+          {
+            "id": "401873119",
+            "status": { "period": 2, "displayClock": "4:12", "type": { "state": "in", "name": "STATUS_IN_PROGRESS" } },
+            "competitions": [
+              {
+                "competitors": [
+                  { "homeAway": "away", "score": "21", "team": { "id": "2", "abbreviation": "BUF", "location": "Buffalo", "name": "Bills" } },
+                  { "homeAway": "home", "score": "17", "team": { "id": "12", "abbreviation": "KC", "location": "Kansas City", "name": "Chiefs" } }
+                ],
+                "situation": {
+                  "down": 1,
+                  "possession": "12",
+                  "downDistanceText": "1st & 10 at KC 15",
+                  "possessionText": "KC 15",
+                  "lastPlay": {
+                    "text": "S.Martin punts 52 yards to KC 15, fair catch.",
+                    "type": { "text": "Punt" },
+                    "team": { "id": "2" },
+                    "drive": { "description": "4 plays, 18 yards", "start": { "text": "BUF 15" }, "result": "PUNT" }
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    """.trimIndent()
+    val parsedBoardObj = LenientJson.parser.parseToJsonElement(postPuntScoreboardJson) as kotlinx.serialization.json.JsonObject
+    val parsedBoard = EspnApiClient().parseScoreboard(parsedBoardObj)
+    assertEquals(1, parsedBoard.games.size)
+    assertNull(
+      "Post-punt commercial break must never misattribute prior BUF punt drive to receiving KC offense",
+      parsedBoard.games.single().currentDrive
+    )
+
+    // 5. Red-Team / Adversarial: NaN/Infinity drive floats, net-negative sack behind origin, and 100-yd safety end spot
+    val hostileTrail = DriveTrailSnapshot(
+      teamEspnId = "2",
+      originText = "BUF 8",
+      originProgressFraction = Float.NaN,
+      segments = listOf(
+        DriveTrailSegment(Float.NaN, 0.20f, DriveSegmentKind.PASS, yards = 12),
+        DriveTrailSegment(0.08f, Float.POSITIVE_INFINITY, DriveSegmentKind.RUN, yards = 99),
+        DriveTrailSegment(0.08f, 0.01f, DriveSegmentKind.LOSS_OR_PENALTY, yards = -7)
+      )
+    )
+    val hostileVis = FieldDriveGeometry.fromGame(
+      awayGame.copy(possessionText = "BUF 1", downDistanceText = "2nd & 17 at BUF 1", currentDrive = hostileTrail)
+    )!!
+    assertEquals("NaN originProgressFraction must fall back cleanly to parsed originText", 0.08f, hostileVis.originFractionFromLeft!!, 0.005f)
+    assertEquals("Non-finite segments must be stripped while valid net-negative sack survives", 1, hostileVis.visualSegments.size)
+    assertTrue(hostileVis.visualSegments.single().fromFractionFromLeft.isFinite())
+    assertTrue(hostileVis.visualSegments.single().toFractionFromLeft.isFinite())
+
+    // Tiny / extreme viewport dimensions on computeYGoalpost must never produce NaN or inverted coordinates
+    val tinyLeft = FieldDriveGeometry.computeYGoalpost(40f, 12f, 10f, 0.1f, isLeftEndzone = true)
+    assertTrue(tinyLeft.stemBaseX > tinyLeft.crossbarX && tinyLeft.outerUprightTipX < tinyLeft.crossbarX)
   }
 
   @Test

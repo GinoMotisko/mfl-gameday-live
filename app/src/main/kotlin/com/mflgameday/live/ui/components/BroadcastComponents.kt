@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.SubcomposeAsyncImage
 import com.mflgameday.live.BuildConfig
+import com.mflgameday.live.model.DriveSegmentKind
 import com.mflgameday.live.model.ExposureRole
 import com.mflgameday.live.model.FantasyPlayer
 import com.mflgameday.live.model.GameEventKind
@@ -786,6 +787,25 @@ fun SpecialTeamsStatusBadge(
   }
 }
 
+data class EndzoneGoalpostGeometry(
+  val isLeftEndzone: Boolean,
+  val stemBaseX: Float,
+  val crossbarX: Float,
+  val outerUprightTipX: Float,
+  val crossbarTopY: Float,
+  val crossbarBottomY: Float,
+  val centerY: Float,
+  val outerTopTipY: Float,
+  val outerBottomTipY: Float,
+  val teamLabelCenterX: Float
+)
+
+data class VisualDriveSegment(
+  val fromFractionFromLeft: Float,
+  val toFractionFromLeft: Float,
+  val kind: DriveSegmentKind
+)
+
 data class FieldDriveVisualState(
   val awayCode: String,
   val homeCode: String,
@@ -798,15 +818,104 @@ data class FieldDriveVisualState(
   val inRedZone: Boolean,
   val fieldSituation: LiveFieldSituation,
   val downDistanceText: String,
-  val possessionText: String
-)
+  val possessionText: String,
+  val originFractionFromLeft: Float? = null,
+  val originText: String = "",
+  val originYardNumber: Int? = null,
+  val driveDescription: String = "",
+  val visualSegments: List<VisualDriveSegment> = emptyList()
+) {
+  val directionCaption: String
+    get() = if (drivesLeftToRight) "$awayCode ➔ $homeCode" else "$awayCode ⬅ $homeCode"
+
+  val microOriginCaption: String
+    get() = if (originText.isNotBlank()) {
+      if (drivesLeftToRight) "From $originText ➔" else "⬅ From $originText"
+    } else {
+      directionCaption
+    }
+}
 
 object FieldDriveGeometry {
   private val distanceRegex = Regex("""&\s*(\d+)""")
 
+  /**
+   * Computes true 2.5D `Y`-goalpost coordinates for either endzone:
+   * - Single center ground post (`stemBaseX`) ALWAYS faces inward toward the 50-yard line
+   *   (`stemBaseX > crossbarX` on Left Endzone; `stemBaseX < crossbarX` on Right Endzone).
+   * - Outer two uprights (`outerUprightTipX`) ALWAYS flare back into the endzone away from the 50
+   *   (`outerUprightTipX < crossbarX` on Left Endzone; `outerUprightTipX > crossbarX` on Right Endzone).
+   * - Team abbreviation center (`teamLabelCenterX`) stays cleanly clear of `stemBaseX`.
+   */
+  fun computeYGoalpost(
+    fieldWidthPx: Float,
+    fieldHeightPx: Float,
+    endzoneWidthPx: Float,
+    densityPxPerDp: Float,
+    isLeftEndzone: Boolean
+  ): EndzoneGoalpostGeometry {
+    val d = densityPxPerDp.coerceAtLeast(0.5f)
+    val yTop = fieldHeightPx * 0.35f
+    val yBot = fieldHeightPx * 0.65f
+    val yMid = fieldHeightPx * 0.50f
+    val spread = 2.2f * d
+
+    val cbOffset = 4.8f * d
+    val outerOffset = 1.7f * d
+    val stemOffset = (8.2f * d).coerceAtMost(endzoneWidthPx * 0.30f).coerceAtLeast(cbOffset + 1.8f * d)
+
+    val crossbarX = if (isLeftEndzone) cbOffset else fieldWidthPx - cbOffset
+    val outerTipX = if (isLeftEndzone) outerOffset else fieldWidthPx - outerOffset
+    val stemBaseX = if (isLeftEndzone) stemOffset else fieldWidthPx - stemOffset
+    val labelCenterX = if (isLeftEndzone) endzoneWidthPx * 0.63f else fieldWidthPx - endzoneWidthPx * 0.63f
+
+    return EndzoneGoalpostGeometry(
+      isLeftEndzone = isLeftEndzone,
+      stemBaseX = stemBaseX,
+      crossbarX = crossbarX,
+      outerUprightTipX = outerTipX,
+      crossbarTopY = yTop,
+      crossbarBottomY = yBot,
+      centerY = yMid,
+      outerTopTipY = yTop - spread,
+      outerBottomTipY = yBot + spread,
+      teamLabelCenterX = labelCenterX
+    )
+  }
+
+  /**
+   * Formats a compact, zero-duplication single-line Down & Distance caption for Fantasy Player cards
+   * (e.g. `"3rd & 4 · KC 38"`, `"2nd & 6 at DET 38"`, or `"DEF · 3rd & Goal at BUF 3"`).
+   */
+  fun formatCompactPlayerSituation(
+    drive: FieldDriveVisualState,
+    isDefensiveView: Boolean = false
+  ): String {
+    val prefix = if (isDefensiveView) "DEF · " else ""
+    return when (drive.fieldSituation) {
+      LiveFieldSituation.KICKOFF_PENDING -> "${prefix}Awaiting Kickoff · ${drive.possessionText}".trim(' ', '·')
+      LiveFieldSituation.PAT_PENDING -> {
+        val spot = drive.possessionText.takeIf { it.isNotBlank() }
+        if (spot != null) "${prefix}PAT / 2-Pt · $spot" else "${prefix}PAT / 2-Pt Try"
+      }
+      LiveFieldSituation.SCRIMMAGE_DRIVE -> {
+        val down = drive.downDistanceText.trim()
+        val spot = drive.possessionText.trim()
+        val core = when {
+          down.isBlank() && spot.isNotBlank() -> "Ball on $spot"
+          down.isBlank() -> "Live Drive"
+          spot.isBlank() -> down
+          down.contains(spot, ignoreCase = true) || down.contains(" at ", ignoreCase = true) -> down
+          else -> "$down · $spot"
+        }
+        "$prefix$core"
+      }
+    }
+  }
+
   fun fromGame(game: NflGameState): FieldDriveVisualState? {
     if (game.phase != GamePhase.LIVE || game.possessionEspnId == null) return null
-    val progress = game.fieldProgressFraction ?: return null
+    val progress = game.fieldProgressFraction?.takeIf { it.isFinite() } ?: return null
     val awayHasBall = game.possessionEspnId == game.away.espnId
     val ballFromLeft = if (awayHasBall) {
       progress.coerceIn(0.01f, 0.99f)
@@ -851,6 +960,29 @@ object FieldDriveGeometry {
       LiveFieldSituation.SCRIMMAGE_DRIVE -> downTxt.ifBlank { "Live Drive" }
     }
 
+    val activeDrive = game.currentDrive?.takeIf {
+      game.fieldSituation == LiveFieldSituation.SCRIMMAGE_DRIVE &&
+        (it.teamEspnId == null || it.teamEspnId == game.possessionEspnId)
+    }
+    val rawOriginProg = activeDrive?.originProgressFraction?.takeIf { it.isFinite() }
+      ?: activeDrive?.originText
+        ?.let { NflGameState.parseProgressForPossessionSpot(it, game.possessionTeam) }
+        ?.takeIf { it.isFinite() }
+    val originFromLeft = rawOriginProg?.let { prog ->
+      if (awayHasBall) prog.coerceIn(0.01f, 0.99f) else (1f - prog).coerceIn(0.01f, 0.99f)
+    }
+    val visualSegments = activeDrive?.segments
+      ?.filter { it.fromProgress.isFinite() && it.toProgress.isFinite() }
+      ?.map { seg ->
+        val fLeft = if (awayHasBall) seg.fromProgress.coerceIn(0.01f, 0.99f) else (1f - seg.fromProgress).coerceIn(0.01f, 0.99f)
+        val tLeft = if (awayHasBall) seg.toProgress.coerceIn(0.0f, 1.0f) else (1f - seg.toProgress).coerceIn(0.0f, 1.0f)
+        VisualDriveSegment(
+          fromFractionFromLeft = fLeft,
+          toFractionFromLeft = tLeft,
+          kind = seg.kind
+        )
+      }.orEmpty()
+
     return FieldDriveVisualState(
       awayCode = game.away.team.code,
       homeCode = game.home.team.code,
@@ -863,7 +995,12 @@ object FieldDriveGeometry {
       inRedZone = game.effectiveInRedZone,
       fieldSituation = game.fieldSituation,
       downDistanceText = resolvedHeaderLeft,
-      possessionText = resolvedSpotLabel
+      possessionText = resolvedSpotLabel,
+      originFractionFromLeft = originFromLeft,
+      originText = activeDrive?.originText?.trim().orEmpty(),
+      originYardNumber = activeDrive?.originYardNumber,
+      driveDescription = activeDrive?.description?.trim().orEmpty(),
+      visualSegments = visualSegments
     )
   }
 }
@@ -890,7 +1027,8 @@ fun GooglePinnedLinearField(
     game.fieldSituation,
     game.downDistanceText,
     game.possessionText,
-    game.yardLine
+    game.yardLine,
+    game.currentDrive
   ) {
     FieldDriveGeometry.fromGame(game)
   } ?: return
@@ -920,8 +1058,14 @@ fun GooglePinnedLinearField(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
       ) {
+        val headerLeftText = buildString {
+          append(drive.downDistanceText.ifBlank { "Live Drive" })
+          if (!isKickoff && !isPat && drive.originText.isNotBlank()) {
+            append(" · From ${drive.originText}")
+          }
+        }
         Text(
-          text = drive.downDistanceText.ifBlank { "Live Drive" },
+          text = headerLeftText,
           style = MaterialTheme.typography.labelSmall,
           fontWeight = FontWeight.Bold,
           color = when {
@@ -972,6 +1116,7 @@ fun GooglePinnedLinearField(
     ) {
       val w = size.width
       val h = size.height
+      if (w <= 8f || h <= 8f) return@Canvas
       val ezW = (w * 0.095f).coerceAtLeast(30.dp.toPx())
       val playW = (w - ezW * 2f).coerceAtLeast(40f)
 
@@ -992,8 +1137,25 @@ fun GooglePinnedLinearField(
         )
 
         if (!isPat) {
-          val driveFillColor = if (drive.inRedZone) ext.redZoneAlert.copy(alpha = 0.16f) else ext.turfAccent.copy(alpha = 0.12f)
-          if (drive.drivesLeftToRight) {
+          val driveFillColor = if (drive.inRedZone) ext.redZoneAlert.copy(alpha = 0.16f) else ext.turfAccent.copy(alpha = 0.14f)
+          val originX = drive.originFractionFromLeft?.let { ezW + it * playW }
+          if (originX != null) {
+            val leftEdge = minOf(originX, ballX)
+            val spanW = kotlin.math.abs(ballX - originX).coerceAtLeast(2f)
+            drawRect(
+              color = driveFillColor,
+              topLeft = Offset(leftEdge, 0f),
+              size = Size(spanW, h)
+            )
+            // Vertical dashed Drive Origin marker line
+            drawLine(
+              color = Color(0xFF7DD3FC).copy(alpha = 0.52f),
+              start = Offset(originX, 0f),
+              end = Offset(originX, h),
+              strokeWidth = 1.1.dp.toPx(),
+              pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f))
+            )
+          } else if (drive.drivesLeftToRight) {
             drawRect(
               color = driveFillColor,
               topLeft = Offset(ezW, 0f),
@@ -1054,30 +1216,49 @@ fun GooglePinnedLinearField(
         }
       }
 
-      // 5. Endzone Team Codes & Yellow Goalposts on both outer edges
-      val gpStroke = 1.7.dp.toPx()
-      val gpInset = 4.dp.toPx()
-      val gpCross = 9.5.dp.toPx()
-      // Left goalpost
-      drawLine(gold, Offset(gpInset, h / 2f), Offset(gpCross, h / 2f), gpStroke, cap = StrokeCap.Round)
-      drawLine(gold, Offset(gpCross, h * 0.25f), Offset(gpCross, h * 0.75f), gpStroke, cap = StrokeCap.Round)
-      drawLine(gold, Offset(gpInset + 1.dp.toPx(), h * 0.25f), Offset(gpCross, h * 0.25f), gpStroke, cap = StrokeCap.Round)
-      drawLine(gold, Offset(gpInset + 1.dp.toPx(), h * 0.75f), Offset(gpCross, h * 0.75f), gpStroke, cap = StrokeCap.Round)
-      // Right goalpost
-      drawLine(gold, Offset(w - gpInset, h / 2f), Offset(w - gpCross, h / 2f), gpStroke, cap = StrokeCap.Round)
-      drawLine(gold, Offset(w - gpCross, h * 0.25f), Offset(w - gpCross, h * 0.75f), gpStroke, cap = StrokeCap.Round)
-      drawLine(gold, Offset(w - gpInset - 1.dp.toPx(), h * 0.25f), Offset(w - gpCross, h * 0.25f), gpStroke, cap = StrokeCap.Round)
-      drawLine(gold, Offset(w - gpInset - 1.dp.toPx(), h * 0.75f), Offset(w - gpCross, h * 0.75f), gpStroke, cap = StrokeCap.Round)
+      // 5. Endzone Team Codes & True 2.5D Y-Goalposts (single ground post facing 50-yd line; outer uprights flaring back)
+      val densityPx = 1.dp.toPx()
+      val gpCollarColor = Color(0xFF0A121C).copy(alpha = 0.82f)
+      val gpTipHighlight = Color(0xFFFFF59D)
+      val gpCollarStroke = 2.9.dp.toPx()
+      val gpGoldStroke = 1.7.dp.toPx()
+      val leftGp = FieldDriveGeometry.computeYGoalpost(w, h, ezW, densityPx, isLeftEndzone = true)
+      val rightGp = FieldDriveGeometry.computeYGoalpost(w, h, ezW, densityPx, isLeftEndzone = false)
+
+      for (gp in listOf(leftGp, rightGp)) {
+        // Dark contrast collar so gold stands out on red/gold/yellow endzones
+        drawLine(gpCollarColor, Offset(gp.stemBaseX, gp.centerY), Offset(gp.crossbarX, gp.centerY), gpCollarStroke, cap = StrokeCap.Round)
+        drawLine(gpCollarColor, Offset(gp.crossbarX, gp.crossbarTopY), Offset(gp.crossbarX, gp.crossbarBottomY), gpCollarStroke, cap = StrokeCap.Round)
+        drawLine(gpCollarColor, Offset(gp.crossbarX, gp.crossbarTopY), Offset(gp.outerUprightTipX, gp.outerTopTipY), gpCollarStroke, cap = StrokeCap.Round)
+        drawLine(gpCollarColor, Offset(gp.crossbarX, gp.crossbarBottomY), Offset(gp.outerUprightTipX, gp.outerBottomTipY), gpCollarStroke, cap = StrokeCap.Round)
+
+        // White ground-anchor base pad facing the 50-yard line
+        drawCircle(
+          color = Color.White.copy(alpha = 0.84f),
+          radius = 1.45.dp.toPx(),
+          center = Offset(gp.stemBaseX, gp.centerY)
+        )
+
+        // Championship Gold Y-goalpost frame
+        drawLine(gold, Offset(gp.stemBaseX, gp.centerY), Offset(gp.crossbarX, gp.centerY), gpGoldStroke, cap = StrokeCap.Round)
+        drawLine(gold, Offset(gp.crossbarX, gp.crossbarTopY), Offset(gp.crossbarX, gp.crossbarBottomY), gpGoldStroke, cap = StrokeCap.Round)
+        drawLine(gold, Offset(gp.crossbarX, gp.crossbarTopY), Offset(gp.outerUprightTipX, gp.outerTopTipY), gpGoldStroke, cap = StrokeCap.Round)
+        drawLine(gold, Offset(gp.crossbarX, gp.crossbarBottomY), Offset(gp.outerUprightTipX, gp.outerBottomTipY), gpGoldStroke, cap = StrokeCap.Round)
+
+        // Glowing upright pole tips flaring back away from the 50
+        drawCircle(gpTipHighlight, radius = 1.35.dp.toPx(), center = Offset(gp.outerUprightTipX, gp.outerTopTipY))
+        drawCircle(gpTipHighlight, radius = 1.35.dp.toPx(), center = Offset(gp.outerUprightTipX, gp.outerBottomTipY))
+      }
 
       val awayLayout = textMeasurer.measure(drive.awayCode, style = ezTextStyle)
       drawText(
         textLayoutResult = awayLayout,
-        topLeft = Offset(ezW * 0.58f - awayLayout.size.width / 2f, (h - awayLayout.size.height) / 2f)
+        topLeft = Offset(leftGp.teamLabelCenterX - awayLayout.size.width / 2f, (h - awayLayout.size.height) / 2f)
       )
       val homeLayout = textMeasurer.measure(drive.homeCode, style = ezTextStyle)
       drawText(
         textLayoutResult = homeLayout,
-        topLeft = Offset(w - ezW * 0.58f - homeLayout.size.width / 2f, (h - homeLayout.size.height) / 2f)
+        topLeft = Offset(rightGp.teamLabelCenterX - homeLayout.size.width / 2f, (h - homeLayout.size.height) / 2f)
       )
 
       // 6. Glowing Yellow 1st-Down Line (only during active scrimmage drives)
@@ -1092,10 +1273,129 @@ fun GooglePinnedLinearField(
         )
       }
 
-      // 7. Live Football Puck / Kickoff Tee & Flight Arc
-      val centerY = h * 0.45f
+      // 7. Drive Trail Flight Telemetry (Pass Arcs ⌒ + Ground Run Rails ━━ + Loss Under-Loops ◡ + Origin Pin)
+      val centerY = if (!isKickoff && !isPat && (drive.visualSegments.isNotEmpty() || drive.originFractionFromLeft != null)) {
+        h * 0.54f
+      } else {
+        h * 0.45f
+      }
       val ballRx = 6.dp.toPx()
       val ballRy = 4.dp.toPx()
+
+      if (!isKickoff && !isPat) {
+        val passArcColor = Color(0xFF7DD3FC)
+        val runRailColor = Color(0xFF34D399)
+        val lossLoopColor = Color(0xFFFB7185)
+        val originPinColor = Color(0xFF0284C7)
+
+        if (drive.visualSegments.isNotEmpty()) {
+          for (seg in drive.visualSegments) {
+            val x1 = ezW + seg.fromFractionFromLeft * playW
+            val x2 = ezW + seg.toFractionFromLeft * playW
+            when (seg.kind) {
+              DriveSegmentKind.INCOMPLETE -> {
+                val t = 2.dp.toPx()
+                drawLine(Color.White.copy(alpha = 0.42f), Offset(x1 - t, centerY - t), Offset(x1 + t, centerY + t), 1.1.dp.toPx())
+                drawLine(Color.White.copy(alpha = 0.42f), Offset(x1 + t, centerY - t), Offset(x1 - t, centerY + t), 1.1.dp.toPx())
+              }
+              DriveSegmentKind.RUN -> {
+                drawLine(
+                  color = runRailColor,
+                  start = Offset(x1, centerY),
+                  end = Offset(x2, centerY),
+                  strokeWidth = 2.4.dp.toPx(),
+                  cap = StrokeCap.Round
+                )
+              }
+              DriveSegmentKind.PASS -> {
+                val span = kotlin.math.abs(x2 - x1)
+                val maxPeak = (h * 0.42f).coerceAtLeast(2.dp.toPx())
+                val minPeak = 10.dp.toPx().coerceAtMost(maxPeak)
+                val peakOffset = (span * 0.44f).coerceIn(minPeak, maxPeak)
+                val arc = Path().apply {
+                  moveTo(x1, centerY)
+                  quadraticTo((x1 + x2) / 2f, (centerY - peakOffset).coerceAtLeast(3.dp.toPx()), x2, centerY)
+                }
+                drawPath(
+                  path = arc,
+                  color = passArcColor,
+                  style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round)
+                )
+              }
+              DriveSegmentKind.LOSS_OR_PENALTY -> {
+                val dip = (h * 0.20f).coerceAtLeast(7.dp.toPx())
+                val lossArc = Path().apply {
+                  moveTo(x1, centerY)
+                  quadraticTo((x1 + x2) / 2f, (centerY + dip).coerceAtMost(h - 2.dp.toPx()), x2, centerY)
+                }
+                drawPath(
+                  path = lossArc,
+                  color = lossLoopColor,
+                  style = androidx.compose.ui.graphics.drawscope.Stroke(
+                    width = 1.6.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f)),
+                    cap = StrokeCap.Round
+                  )
+                )
+              }
+            }
+            if (seg.kind != DriveSegmentKind.INCOMPLETE) {
+              val nodeCol = when (seg.kind) {
+                DriveSegmentKind.PASS -> passArcColor
+                DriveSegmentKind.LOSS_OR_PENALTY -> lossLoopColor
+                else -> runRailColor
+              }
+              drawCircle(Color(0xFF0B131C), radius = 2.4.dp.toPx(), center = Offset(x2, centerY))
+              drawCircle(nodeCol, radius = 1.6.dp.toPx(), center = Offset(x2, centerY))
+            }
+          }
+        } else if (drive.originFractionFromLeft != null) {
+          // Scoreboard-only fallback before summary arrives: clean drive span line from origin to ball
+          val ox = ezW + drive.originFractionFromLeft * playW
+          drawLine(
+            color = runRailColor.copy(alpha = 0.80f),
+            start = Offset(ox, centerY),
+            end = Offset(ballX, centerY),
+            strokeWidth = 2.2.dp.toPx(),
+            cap = StrokeCap.Round
+          )
+        }
+
+        // Drive Origin Anchor Pin + Top Yard Pill (on >= 50dp fields when clear of ball)
+        drive.originFractionFromLeft?.let { origFrac ->
+          val ox = ezW + origFrac * playW
+          drawCircle(Color.White, radius = 4.3.dp.toPx(), center = Offset(ox, centerY))
+          drawCircle(originPinColor, radius = 3.0.dp.toPx(), center = Offset(ox, centerY))
+
+          val yardNum = drive.originYardNumber
+          if (yardNum != null && h >= 50.dp.toPx() && playW >= 24.dp.toPx()) {
+            val originTagStyle = TextStyle(
+              color = Color.White,
+              fontSize = 7.2.sp,
+              fontWeight = FontWeight.ExtraBold,
+              fontFamily = FontFamily.Monospace
+            )
+            val tagLayout = textMeasurer.measure(yardNum.toString(), style = originTagStyle)
+            val pillW = (tagLayout.size.width + 6.dp.toPx()).coerceAtLeast(14.dp.toPx())
+            if (playW >= pillW + 4.dp.toPx()) {
+              val pillH = tagLayout.size.height + 2.dp.toPx()
+              val minPillLeft = ezW + 1.dp.toPx()
+              val maxPillLeft = (w - ezW - pillW - 1.dp.toPx()).coerceAtLeast(minPillLeft)
+              val pillLeft = (ox - pillW / 2f).coerceIn(minPillLeft, maxPillLeft)
+              drawRoundRect(
+                color = originPinColor.copy(alpha = 0.92f),
+                topLeft = Offset(pillLeft, 2.dp.toPx()),
+                size = Size(pillW, pillH),
+                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+              )
+              drawText(
+                textLayoutResult = tagLayout,
+                topLeft = Offset(pillLeft + (pillW - tagLayout.size.width) / 2f, 2.dp.toPx() + (pillH - tagLayout.size.height) / 2f)
+              )
+            }
+          }
+        }
+      }
 
       if (isKickoff) {
         // Dashed Kickoff Flight Arc from 35-yard Tee to Receiving 12-yard Landing Zone
@@ -1185,12 +1485,15 @@ fun GooglePinnedLinearField(
 }
 
 /**
- * Compact 14.dp Edge-to-Edge Micro-Field Strip (`Modifier.fillMaxWidth()`) shown directly beneath
- * active ball-carrying starters (`hasBall == true`) in Fantasy Matchup rows across all resolutions.
+ * Compact 14.dp Edge-to-Edge Micro-Field Strip (`Modifier.fillMaxWidth()`) paired with an optional
+ * single-line Down & Distance caption (`3rd & 4 · KC 38` | `BUF ➔ KC`) shown beneath active
+ * ball-carrying starters (`hasBall == true`) and inside individual player detail cards.
  */
 @Composable
 fun PlayerMicroDriveStrip(
   game: NflGameState,
+  showSituationHeader: Boolean = true,
+  isDefensiveView: Boolean = false,
   modifier: Modifier = Modifier
 ) {
   if (game.fieldSituation == LiveFieldSituation.KICKOFF_PENDING) return
@@ -1202,67 +1505,133 @@ fun PlayerMicroDriveStrip(
     game.fieldSituation,
     game.downDistanceText,
     game.possessionText,
-    game.yardLine
+    game.yardLine,
+    game.currentDrive
   ) {
     FieldDriveGeometry.fromGame(game)
   } ?: return
 
   val ext = LocalGameDayColors.current
   val gold = Color(0xFFFFD600)
+  val isPat = drive.fieldSituation == LiveFieldSituation.PAT_PENDING
   val borderCol = if (drive.inRedZone) ext.redZoneAlert else ext.cardBorder.copy(alpha = 0.72f)
+  val situationCaption = remember(drive, isDefensiveView) {
+    FieldDriveGeometry.formatCompactPlayerSituation(drive, isDefensiveView = isDefensiveView)
+  }
+  val situationAccent = when {
+    drive.inRedZone && isDefensiveView -> ext.opponentBadge
+    drive.inRedZone -> ext.redZoneAlert
+    isPat -> gold
+    isDefensiveView -> ext.turfAccent
+    else -> if (ext.isDark) gold.copy(alpha = 0.92f) else ext.turfAccent
+  }
 
-  Canvas(
-    modifier = modifier
-      .fillMaxWidth()
-      .height(14.dp)
-      .clip(RoundedCornerShape(4.dp))
-      .border(0.9.dp, borderCol, RoundedCornerShape(4.dp))
+  Column(
+    modifier = modifier.fillMaxWidth(),
+    verticalArrangement = Arrangement.spacedBy(2.dp)
   ) {
-    val w = size.width
-    val h = size.height
-    val ezW = (w * 0.08f).coerceAtLeast(14.dp.toPx())
-    val playW = (w - ezW * 2f).coerceAtLeast(24f)
+    if (showSituationHeader) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Text(
+          text = situationCaption,
+          fontSize = 10.sp,
+          fontFamily = FontFamily.Monospace,
+          fontWeight = FontWeight.Bold,
+          color = situationAccent,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f)
+        )
+        Text(
+          text = drive.microOriginCaption,
+          fontSize = 9.5.sp,
+          fontFamily = FontFamily.Monospace,
+          color = ext.subtleText,
+          maxLines = 1,
+          softWrap = false,
+          modifier = Modifier.padding(start = 6.dp)
+        )
+      }
+    }
 
-    drawRect(color = Color(0xFF0E3121), size = Size(w, h))
-    drawRect(color = Color(drive.awayColorHex).copy(alpha = 0.85f), topLeft = Offset.Zero, size = Size(ezW, h))
-    drawRect(color = Color(drive.homeColorHex).copy(alpha = 0.85f), topLeft = Offset(w - ezW, 0f), size = Size(ezW, h))
+    Canvas(
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(14.dp)
+        .clip(RoundedCornerShape(4.dp))
+        .border(0.9.dp, borderCol, RoundedCornerShape(4.dp))
+    ) {
+      val w = size.width
+      val h = size.height
+      if (w <= 8f || h <= 8f) return@Canvas
+      val ezW = (w * 0.08f).coerceAtLeast(14.dp.toPx())
+      val playW = (w - ezW * 2f).coerceAtLeast(24f)
 
-    val rzStartX = if (drive.targetEndzoneOnRight) ezW + playW * 0.80f else ezW
-    drawRect(
-      color = ext.redZoneAlert.copy(alpha = if (drive.inRedZone) 0.32f else 0.12f),
-      topLeft = Offset(rzStartX, 0f),
-      size = Size(playW * 0.20f, h)
-    )
+      drawRect(color = Color(0xFF0E3121), size = Size(w, h))
+      drawRect(color = Color(drive.awayColorHex).copy(alpha = 0.85f), topLeft = Offset.Zero, size = Size(ezW, h))
+      drawRect(color = Color(drive.homeColorHex).copy(alpha = 0.85f), topLeft = Offset(w - ezW, 0f), size = Size(ezW, h))
 
-    drawLine(Color.White.copy(alpha = 0.85f), Offset(ezW, 0f), Offset(ezW, h), strokeWidth = 1.2.dp.toPx())
-    drawLine(Color.White.copy(alpha = 0.85f), Offset(w - ezW, 0f), Offset(w - ezW, h), strokeWidth = 1.2.dp.toPx())
+      val rzStartX = if (drive.targetEndzoneOnRight) ezW + playW * 0.80f else ezW
+      drawRect(
+        color = ext.redZoneAlert.copy(alpha = if (drive.inRedZone) 0.32f else 0.12f),
+        topLeft = Offset(rzStartX, 0f),
+        size = Size(playW * 0.20f, h)
+      )
 
-    for (i in 1..9) {
-      val lx = ezW + (i * 0.10f) * playW
-      drawLine(
-        color = Color.White.copy(alpha = if (i == 5) 0.62f else 0.18f),
-        start = Offset(lx, 0f),
-        end = Offset(lx, h),
-        strokeWidth = if (i == 5) 1.3.dp.toPx() else 0.8.dp.toPx()
+      drawLine(Color.White.copy(alpha = 0.85f), Offset(ezW, 0f), Offset(ezW, h), strokeWidth = 1.2.dp.toPx())
+      drawLine(Color.White.copy(alpha = 0.85f), Offset(w - ezW, 0f), Offset(w - ezW, h), strokeWidth = 1.2.dp.toPx())
+
+      for (i in 1..9) {
+        val lx = ezW + (i * 0.10f) * playW
+        drawLine(
+          color = Color.White.copy(alpha = if (i == 5) 0.62f else 0.18f),
+          start = Offset(lx, 0f),
+          end = Offset(lx, h),
+          strokeWidth = if (i == 5) 1.3.dp.toPx() else 0.8.dp.toPx()
+        )
+      }
+
+      val ballX = ezW + drive.ballFractionFromLeft * playW
+      drive.originFractionFromLeft?.let { origFrac ->
+        val originX = ezW + origFrac * playW
+        val spanLeft = minOf(originX, ballX)
+        val spanW = kotlin.math.abs(ballX - originX).coerceAtLeast(2f)
+        drawRect(
+          color = ext.turfAccent.copy(alpha = 0.22f),
+          topLeft = Offset(spanLeft, 0f),
+          size = Size(spanW, h)
+        )
+        drawLine(
+          color = Color(0xFF38BDF8),
+          start = Offset(originX, h / 2f),
+          end = Offset(ballX, h / 2f),
+          strokeWidth = 2.1.dp.toPx(),
+          cap = StrokeCap.Round
+        )
+        drawCircle(Color.White, radius = 3.1.dp.toPx(), center = Offset(originX, h / 2f))
+        drawCircle(Color(0xFF0284C7), radius = 2.1.dp.toPx(), center = Offset(originX, h / 2f))
+      }
+
+      drive.firstDownFractionFromLeft?.let { fd ->
+        val fdX = ezW + fd * playW
+        drawLine(gold, Offset(fdX, 0f), Offset(fdX, h), strokeWidth = 1.5.dp.toPx())
+      }
+
+      drawCircle(
+        color = Color.White,
+        radius = 4.5.dp.toPx(),
+        center = Offset(ballX, h / 2f)
+      )
+      drawCircle(
+        color = if (drive.inRedZone) ext.redZoneAlert else gold,
+        radius = 3.4.dp.toPx(),
+        center = Offset(ballX, h / 2f)
       )
     }
-
-    drive.firstDownFractionFromLeft?.let { fd ->
-      val fdX = ezW + fd * playW
-      drawLine(gold, Offset(fdX, 0f), Offset(fdX, h), strokeWidth = 1.5.dp.toPx())
-    }
-
-    val ballX = ezW + drive.ballFractionFromLeft * playW
-    drawCircle(
-      color = Color.White,
-      radius = 4.5.dp.toPx(),
-      center = Offset(ballX, h / 2f)
-    )
-    drawCircle(
-      color = if (drive.inRedZone) ext.redZoneAlert else gold,
-      radius = 3.4.dp.toPx(),
-      center = Offset(ballX, h / 2f)
-    )
   }
 }
 

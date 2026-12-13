@@ -255,6 +255,20 @@ object DiagnosticsLogger {
     }
   }
 
+  fun emailFeedbackIntent(context: Context) {
+    runCatching {
+      val ver = com.mflgameday.live.BuildConfig.VERSION_NAME
+      val subject = "GameDay Live Feedback (v$ver · ${Build.MODEL})"
+      val body = "Share your feedback, league idea, or anything we can make better:\n\n"
+      val mailUri = Uri.parse(
+        "mailto:$SUPPORT_EMAIL?subject=${Uri.encode(subject)}&body=${Uri.encode(body)}"
+      )
+      context.startActivity(Intent(Intent.ACTION_SENDTO, mailUri))
+    }.onFailure {
+      emailSupportIntent(context)
+    }
+  }
+
   fun emailSupportIntent(context: Context) {
     runCatching {
       val report = buildFormattedReport()

@@ -20,6 +20,7 @@
  *
  * Usage:
  *   node scripts/play-publish.mjs status
+ *   node scripts/play-publish.mjs telemetry [--days=30] [--ga-property=<ID>]
  *   node scripts/play-publish.mjs vitals
  *   node scripts/play-publish.mjs reviews
  *   node scripts/play-publish.mjs validate-bundle --aab=app/build/outputs/bundle/playStoreRelease/app-playStore-release.aab
@@ -30,7 +31,7 @@
  *   node scripts/play-publish.mjs sync-graphics --dir=<2-App-Bundle-And-Store-Graphics> [--dry-run]
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,6 +41,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 export const PACKAGE_NAME = 'com.motiskoventures.gameday';
+export const DIRECT_PACKAGE_NAME = 'com.mflgameday.live';
+export const FIREBASE_PROJECT_ID = 'motisko-gameday-play-api';
+export const FIREBASE_PROJECT_NUMBER = '891183575554';
+export const DEFAULT_GA4_PROPERTY_ID = '569551036';
+export const FIREBASE_APP_IDS = {
+  playStore: '1:891183575554:android:2475aef73144c43bd9ed1b',
+  direct: '1:891183575554:android:fefec3677c9436b6d9ed1b'
+};
 export const EXPECTED_CERT_SHA256 = '4FFDDDA61399A4B04CF9A530AD68727F702D6DBBF6754107500265A7E2E350EB';
 export const OP_VAULT_NAME = 'GameDay';
 export const OP_DOCUMENT_TITLE = 'Google Play Publisher Service Account';
@@ -327,7 +336,9 @@ async function playApiFetch(accessToken, url, { method = 'GET', body = undefined
   const res = await fetchImpl(url, { method, headers, body: payload });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`Play API ${method} ${url} -> HTTP ${res.status}: ${text.slice(0, 600)}`);
+    const err = new Error(`Play API ${method} ${url} -> HTTP ${res.status}: ${text.slice(0, 600)}`);
+    err.status = res.status;
+    throw err;
   }
   return text ? JSON.parse(text) : {};
 }
@@ -437,6 +448,625 @@ async function cmdReviews() {
   const { accessToken } = await mintGooglePlayAccessToken();
   const reviews = await playApiFetch(accessToken, `${ANDROID_PUBLISHER_BASE}/reviews`);
   console.log(JSON.stringify(reviews, null, 2));
+}
+
+/**
+ * Pure aggregator separating human GitHub `.apk` downloads from automated `.apk.sha256` checksum fetches,
+ * and summarizing Crashlytics + Play Vitals + GA4 device/OS/session telemetry.
+ */
+export function summarizeGithubReleaseDownloads(releases = []) {
+  let totalApkDownloads = 0;
+  let totalSha256Fetches = 0;
+  const byRelease = releases.map((rel) => {
+    let apkDownloads = 0;
+    let sha256Fetches = 0;
+    for (const asset of rel.assets || []) {
+      const name = String(asset?.name || '');
+      const count = Number(asset?.download_count || 0);
+      if (name.endsWith('.apk')) {
+        apkDownloads += count;
+      } else if (name.endsWith('.sha256')) {
+        sha256Fetches += count;
+      }
+    }
+    totalApkDownloads += apkDownloads;
+    totalSha256Fetches += sha256Fetches;
+    return {
+      tag: rel.tag_name,
+      publishedAt: rel.published_at,
+      apkDownloads,
+      sha256ChecksumFetches: sha256Fetches
+    };
+  });
+  return {
+    releaseCount: releases.length,
+    totalHumanApkDownloads: totalApkDownloads,
+    totalAutomatedSha256Fetches: totalSha256Fetches,
+    latestRelease: byRelease[0] || null,
+    recentReleases: byRelease.slice(0, 6)
+  };
+}
+
+function tryMintGcloudAccessToken() {
+  const winSdkBin = path.join(
+    process.env.LOCALAPPDATA || '',
+    'Google',
+    'Cloud SDK',
+    'google-cloud-sdk',
+    'bin',
+    'gcloud.cmd'
+  );
+  const cmd = process.platform === 'win32' && fs.existsSync(winSdkBin) ? `"${winSdkBin}" auth print-access-token` : 'gcloud auth print-access-token';
+  try {
+    const out = execSync(cmd, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 10000
+    }).trim();
+    if (out) return out;
+  } catch {}
+  return null;
+}
+
+export function summarizeCrashlyticsEditionReports({
+  summary,
+  versions,
+  devices,
+  oses,
+  fatalIssues,
+  nonFatalIssues,
+  anrIssues
+}) {
+  if (summary.status === 404) {
+    return {
+      available: true,
+      initialized: false,
+      note: 'No v1.3.2+ Crashlytics session heartbeat received for this flavor yet.'
+    };
+  }
+  if (summary.status !== 200) {
+    return {
+      available: false,
+      initialized: null,
+      status: summary.status,
+      error: summary.data?.error?.message || summary.error || `Crashlytics appSummary failed (HTTP ${summary.status})`
+    };
+  }
+  const m = summary.data?.groups?.[0]?.metrics?.[0] || {};
+  const subGroupOrNull = (rep) => (rep?.status === 200 ? rep.data?.groups || [] : null);
+  const subErrors = {};
+  for (const [key, rep] of [
+    ['fatalIssues', fatalIssues],
+    ['nonFatalIssues', nonFatalIssues],
+    ['anrIssues', anrIssues],
+    ['devices', devices],
+    ['operatingSystems', oses],
+    ['versions', versions]
+  ]) {
+    if (rep && rep.status !== 200) {
+      subErrors[key] = {
+        status: rep.status,
+        message: rep.data?.error?.message || rep.error || `HTTP ${rep.status}`
+      };
+    }
+  }
+  return {
+    available: Object.keys(subErrors).length === 0,
+    initialized: true,
+    totalUsersCount: Number(m.totalUsersCount || 0),
+    totalSessionsCount: Number(m.totalSessionsCount || 0),
+    crashFreeUsersPercentage: m.crashFreeUsersPercentage ?? 100,
+    crashFreeSessionsPercentage: m.crashFreeSessionsPercentage ?? 100,
+    errorEventsCount: Number(m.eventsCount || 0),
+    fatalIssueGroups: subGroupOrNull(fatalIssues),
+    nonFatalIssueGroups: subGroupOrNull(nonFatalIssues),
+    anrIssueGroups: subGroupOrNull(anrIssues),
+    errorDevices: subGroupOrNull(devices),
+    errorOperatingSystems: subGroupOrNull(oses),
+    errorVersions: subGroupOrNull(versions),
+    ...(Object.keys(subErrors).length > 0 ? { errors: subErrors } : {})
+  };
+}
+
+export function summarizeGooglePlayTelemetry({
+  storeHtmlOk = true,
+  storeHtmlStatus = 200,
+  storeHtmlError = null,
+  downloadBuckets = [],
+  reviewsResp = {},
+  errorIssuesResp = {},
+  anomaliesResp = {}
+} = {}) {
+  const errors = {};
+  if (!storeHtmlOk || storeHtmlError) {
+    errors.publicStoreHtml = {
+      status: storeHtmlStatus ?? null,
+      message: storeHtmlError || `Public Play Store listing returned HTTP ${storeHtmlStatus}`
+    };
+  }
+  if (reviewsResp?.error) {
+    errors.publicReviews = {
+      status: reviewsResp.status ?? null,
+      message: reviewsResp.error
+    };
+  }
+  if (errorIssuesResp?.error) {
+    errors.vitalsErrorIssues = {
+      status: errorIssuesResp.status ?? null,
+      message: errorIssuesResp.error
+    };
+  }
+  if (anomaliesResp?.error) {
+    errors.vitalsAnomalies = {
+      status: anomaliesResp.status ?? null,
+      message: anomaliesResp.error
+    };
+  }
+
+  return {
+    packageName: PACKAGE_NAME,
+    available: Object.keys(errors).length === 0,
+    publicDownloadBucket: !storeHtmlOk || storeHtmlError ? null : downloadBuckets[0] || 'unknown',
+    publicReviewsCount: reviewsResp?.error ? null : (reviewsResp?.reviews || []).length,
+    vitalsErrorIssuesCount: errorIssuesResp?.error ? null : (errorIssuesResp?.errorIssues || []).length,
+    vitalsAnomaliesCount: anomaliesResp?.error ? null : (anomaliesResp?.anomalies || []).length,
+    ...(Object.keys(errors).length > 0 ? { errors } : {})
+  };
+}
+
+async function queryCrashlyticsEdition(gcloudToken, appId, startIso, endIso) {
+  const encApp = encodeURIComponent(appId);
+  const base = `https://firebasecrashlytics.googleapis.com/v1alpha/projects/${FIREBASE_PROJECT_NUMBER}/apps/${encApp}/reports`;
+  const headers = {
+    Authorization: `Bearer ${gcloudToken}`,
+    'x-goog-user-project': FIREBASE_PROJECT_ID
+  };
+  const getRep = async (name, extra = {}) => {
+    const qs = new URLSearchParams({
+      'filter.interval.startTime': startIso,
+      'filter.interval.endTime': endIso,
+      ...extra
+    });
+    try {
+      const res = await fetch(`${base}/${name}?${qs}`, { headers });
+      const json = await res.json().catch(() => null);
+      return { status: res.status, data: json };
+    } catch (e) {
+      return { status: null, data: null, error: e.message };
+    }
+  };
+
+  const [summary, versions, devices, oses, fatalIssues, nonFatalIssues, anrIssues] = await Promise.all([
+    getRep('appSummary'),
+    getRep('topVersions', { pageSize: '10' }),
+    getRep('topAndroidDevices', { pageSize: '10' }),
+    getRep('topOperatingSystems', { pageSize: '10' }),
+    getRep('topIssues', { 'filter.issue.errorTypes': 'FATAL', pageSize: '10' }),
+    getRep('topIssues', { 'filter.issue.errorTypes': 'NON_FATAL', pageSize: '10' }),
+    getRep('topIssues', { 'filter.issue.errorTypes': 'ANR', pageSize: '10' })
+  ]);
+
+  return summarizeCrashlyticsEditionReports({
+    summary,
+    versions,
+    devices,
+    oses,
+    fatalIssues,
+    nonFatalIssues,
+    anrIssues
+  });
+}
+
+export function summarizeGa4PropertyReports({ propertyId, totals, byDevice, byOs, byVersion, byEvent }) {
+  const errors = {};
+  for (const [key, rep] of [
+    ['totalsByStream', totals],
+    ['devices', byDevice],
+    ['operatingSystems', byOs],
+    ['appVersions', byVersion],
+    ['events', byEvent]
+  ]) {
+    if (!rep || rep.status !== 200) {
+      errors[key] = {
+        status: rep?.status ?? null,
+        message: rep?.error || `GA4 ${key} report failed`
+      };
+    }
+  }
+  return {
+    linked: true,
+    available: Object.keys(errors).length === 0,
+    propertyId,
+    totalsByStream: totals,
+    devices: byDevice,
+    operatingSystems: byOs,
+    appVersions: byVersion,
+    events: byEvent,
+    ...(Object.keys(errors).length > 0 ? { errors } : {})
+  };
+}
+
+export function evaluateTelemetryAuditHealth({
+  googlePlay,
+  githubDirectReleases,
+  firebaseCrashlytics,
+  bigQuerySandbox,
+  googleAnalytics4
+}) {
+  const degradedSources = [];
+  const pendingSources = [];
+  if (!googlePlay?.available) degradedSources.push('googlePlay');
+  if (!githubDirectReleases?.available) degradedSources.push('githubDirectReleases');
+  if (!firebaseCrashlytics?.available) degradedSources.push('firebaseCrashlytics');
+  if (!bigQuerySandbox?.available) {
+    if (bigQuerySandbox?.exportStatus === 'EXPORT_PENDING_NOT_VERIFIED') {
+      pendingSources.push('bigQuerySandbox');
+    } else {
+      degradedSources.push('bigQuerySandbox');
+    }
+  }
+  if (!googleAnalytics4?.available) degradedSources.push('googleAnalytics4');
+
+  const status =
+    degradedSources.length > 0
+      ? 'DEGRADED'
+      : pendingSources.length > 0
+        ? 'EXPORT_PENDING_NOT_VERIFIED'
+        : 'OK';
+
+  return {
+    status,
+    degradedSources,
+    pendingSources,
+    exitCode: status === 'OK' ? 0 : 1
+  };
+}
+
+async function queryGa4PropertyTelemetry(analyticsBearerToken, explicitPropertyId, { startIso, endIso }) {
+  const propertyId = String(explicitPropertyId || DEFAULT_GA4_PROPERTY_ID).replace(/^properties\//, '');
+  const startDate = startIso.slice(0, 10);
+  const endDate = endIso.slice(0, 10);
+  const headers = {
+    Authorization: `Bearer ${analyticsBearerToken}`,
+    'Content-Type': 'application/json'
+  };
+
+  const runReport = async (dimensions, metrics) => {
+    try {
+      const res = await fetch(`https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          dateRanges: [{ startDate, endDate }],
+          dimensions: dimensions.map((name) => ({ name })),
+          metrics: metrics.map((name) => ({ name })),
+          limit: 25
+        })
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) return { status: res.status, error: json?.error?.message || 'GA4 query failed' };
+      return {
+        status: 200,
+        rows: (json?.rows || []).map((r) => ({
+          dimensions: (r.dimensionValues || []).map((d) => d.value),
+          metrics: (r.metricValues || []).map((m) => m.value)
+        }))
+      };
+    } catch (e) {
+      return { status: null, error: e.message };
+    }
+  };
+
+  const [totals, byDevice, byOs, byVersion, byEvent] = await Promise.all([
+    runReport(['streamName'], ['activeUsers', 'sessions', 'newUsers', 'eventCount']),
+    runReport(['mobileDeviceBranding', 'mobileDeviceMarketingName', 'mobileDeviceModel'], ['activeUsers', 'sessions']),
+    runReport(['operatingSystemWithVersion'], ['activeUsers', 'sessions']),
+    runReport(['appVersion'], ['activeUsers', 'sessions']),
+    runReport(['eventName'], ['eventCount', 'totalUsers'])
+  ]);
+
+  return summarizeGa4PropertyReports({ propertyId, totals, byDevice, byOs, byVersion, byEvent });
+}
+
+export function buildGa4BigQuerySummaryRequest({ projectId = FIREBASE_PROJECT_ID, datasetId, startIso, endIso }) {
+  if (!/^analytics_[0-9]+$/.test(String(datasetId || ''))) {
+    throw new Error(`Invalid GA4 BigQuery dataset identifier: ${datasetId}`);
+  }
+  const startMs = Date.parse(startIso);
+  const endMs = Date.parse(endIso);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
+    throw new Error(`Invalid telemetry interval: ${startIso} .. ${endIso}`);
+  }
+  const startSuffix = new Date(startMs).toISOString().slice(0, 10).replace(/-/g, '');
+  const endSuffix = new Date(endMs).toISOString().slice(0, 10).replace(/-/g, '');
+  const startMicros = String(Math.trunc(startMs * 1000));
+  const endMicros = String(Math.trunc(endMs * 1000));
+
+  const query = `
+    SELECT
+      app_info.id AS package_name,
+      app_info.version AS app_version,
+      device.mobile_brand_name AS brand,
+      device.mobile_marketing_name AS marketing_name,
+      device.mobile_model_name AS model,
+      device.operating_system_version AS os_version,
+      COUNT(DISTINCT user_pseudo_id) AS users,
+      COUNTIF(event_name = 'session_start') AS sessions,
+      COUNTIF(event_name = 'first_open') AS first_opens
+    FROM \`${projectId}.${datasetId}.events_*\`
+    WHERE _TABLE_SUFFIX BETWEEN @startSuffix AND @endSuffix
+      AND event_timestamp BETWEEN @startMicros AND @endMicros
+    GROUP BY 1, 2, 3, 4, 5, 6
+    ORDER BY sessions DESC
+    LIMIT 25
+  `;
+
+  return {
+    query,
+    useLegacySql: false,
+    timeoutMs: 10000,
+    parameterMode: 'NAMED',
+    queryParameters: [
+      { name: 'startSuffix', parameterType: { type: 'STRING' }, parameterValue: { value: startSuffix } },
+      { name: 'endSuffix', parameterType: { type: 'STRING' }, parameterValue: { value: endSuffix } },
+      { name: 'startMicros', parameterType: { type: 'INT64' }, parameterValue: { value: startMicros } },
+      { name: 'endMicros', parameterType: { type: 'INT64' }, parameterValue: { value: endMicros } }
+    ]
+  };
+}
+
+export function summarizeBigQueryGa4Export({
+  datasetIds = [],
+  queryAttempted = false,
+  queryOk = false,
+  queryStatus = null,
+  queryJson = null,
+  queryError = null
+} = {}) {
+  const gaDataset = datasetIds.find((id) => /^analytics_[0-9]+$/.test(id));
+  if (!gaDataset) {
+    return {
+      available: false,
+      exportStatus: 'EXPORT_PENDING_NOT_VERIFIED',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: null,
+      note: 'Export pending / not verified: BigQuery GA4 daily export linked in Firebase; dataset analytics_569551036 materializes on first overnight UTC export.'
+    };
+  }
+  if (!queryAttempted) {
+    return {
+      available: false,
+      exportStatus: 'EXPORT_PENDING_NOT_VERIFIED',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: null,
+      note: 'Export pending / not verified: BigQuery GA4 query not executed.'
+    };
+  }
+  if (queryError) {
+    return {
+      available: false,
+      exportStatus: 'ERROR',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: null,
+      status: queryStatus,
+      error: queryError
+    };
+  }
+  const errMsg = String(queryJson?.error?.message || '');
+  if (queryOk && queryJson?.jobComplete !== false) {
+    const cols = (queryJson?.schema?.fields || []).map((f) => f.name);
+    const rows = (queryJson?.rows || []).map((r) => {
+      const obj = {};
+      (r.f || []).forEach((cell, i) => {
+        obj[cols[i] || `col_${i}`] = cell.v;
+      });
+      return obj;
+    });
+    return {
+      available: true,
+      exportStatus: 'VERIFIED',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: rows
+    };
+  }
+  if (/not found|does not match any table/i.test(errMsg)) {
+    return {
+      available: false,
+      exportStatus: 'EXPORT_PENDING_NOT_VERIFIED',
+      linkedDatasets: datasetIds,
+      ga4BigQueryBreakdown: null,
+      note: 'Export pending / not verified: BigQuery GA4 dataset exists, waiting on first overnight UTC events_YYYYMMDD table.'
+    };
+  }
+  return {
+    available: false,
+    exportStatus: 'ERROR',
+    linkedDatasets: datasetIds,
+    ga4BigQueryBreakdown: null,
+    status: queryStatus,
+    error: errMsg || (queryOk ? 'BigQuery query timed out before completion' : `BigQuery query HTTP ${queryStatus}`)
+  };
+}
+
+async function queryBigQueryDatasetsAndGa4Summary(gcloudToken, { startIso, endIso }) {
+  const headers = {
+    Authorization: `Bearer ${gcloudToken}`,
+    'x-goog-user-project': FIREBASE_PROJECT_ID,
+    'Content-Type': 'application/json'
+  };
+  let dsRes;
+  try {
+    dsRes = await fetch(
+      `https://bigquery.googleapis.com/bigquery/v2/projects/${FIREBASE_PROJECT_ID}/datasets`,
+      { headers: { Authorization: `Bearer ${gcloudToken}`, 'x-goog-user-project': FIREBASE_PROJECT_ID } }
+    );
+  } catch (e) {
+    return { available: false, exportStatus: 'ERROR', status: null, error: e.message };
+  }
+  const dsJson = await dsRes.json().catch(() => null);
+  if (!dsRes.ok) {
+    return {
+      available: false,
+      exportStatus: 'ERROR',
+      status: dsRes.status,
+      error: dsJson?.error?.message || `BigQuery datasets query failed (HTTP ${dsRes.status})`
+    };
+  }
+  const datasetIds = (dsJson?.datasets || []).map((d) => d.datasetReference?.datasetId).filter(Boolean);
+  const gaDataset = datasetIds.find((id) => /^analytics_[0-9]+$/.test(id));
+  if (!gaDataset) {
+    return summarizeBigQueryGa4Export({ datasetIds, queryAttempted: false });
+  }
+
+  const queryPayload = buildGa4BigQuerySummaryRequest({
+    projectId: FIREBASE_PROJECT_ID,
+    datasetId: gaDataset,
+    startIso,
+    endIso
+  });
+  try {
+    const qRes = await fetch(
+      `https://bigquery.googleapis.com/bigquery/v2/projects/${FIREBASE_PROJECT_ID}/queries`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(queryPayload)
+      }
+    );
+    const qJson = await qRes.json().catch(() => null);
+    return summarizeBigQueryGa4Export({
+      datasetIds,
+      queryAttempted: true,
+      queryOk: qRes.ok,
+      queryStatus: qRes.status,
+      queryJson: qJson
+    });
+  } catch (e) {
+    return summarizeBigQueryGa4Export({
+      datasetIds,
+      queryAttempted: true,
+      queryOk: false,
+      queryStatus: null,
+      queryError: e.message
+    });
+  }
+}
+
+async function cmdTelemetry(flags) {
+  const days = Math.max(1, Math.min(90, Number(flags.days || 30) || 30));
+  const now = new Date();
+  const start = new Date(now.getTime() - days * 24 * 3600 * 1000);
+  const startIso = start.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const endIso = now.toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  const [{ accessToken: playToken }, storeHtmlResult, ghReleasesResult] = await Promise.all([
+    mintGooglePlayAccessToken({
+      scopes: [
+        'https://www.googleapis.com/auth/androidpublisher',
+        'https://www.googleapis.com/auth/playdeveloperreporting',
+        'https://www.googleapis.com/auth/analytics.readonly'
+      ]
+    }),
+    fetch(`${PUBLIC_STORE_URL}&hl=en_US&gl=US`)
+      .then(async (res) => ({ ok: res.ok, status: res.status, text: await res.text(), error: null }))
+      .catch((e) => ({ ok: false, status: null, text: '', error: e.message })),
+    fetch('https://api.github.com/repos/GinoMotisko/mfl-gameday-live/releases?per_page=30', {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'gameday-play-publish-telemetry' }
+    })
+      .then(async (res) => {
+        const json = await res.json().catch(() => null);
+        return res.ok
+          ? { ok: true, status: res.status, releases: Array.isArray(json) ? json : [], error: null }
+          : { ok: false, status: res.status, releases: null, error: json?.message || `GitHub API HTTP ${res.status}` };
+      })
+      .catch((e) => ({ ok: false, status: null, releases: null, error: e.message }))
+  ]);
+
+  const downloadBuckets = storeHtmlResult.ok
+    ? [...new Set([...storeHtmlResult.text.matchAll(/"([0-9][0-9,]*\+)"/g)].map((m) => m[1]))]
+    : [];
+
+  const capturePlayErr = (e) => ({ error: e.message, status: e.status ?? null });
+  const [errorIssues, anomalies, reviews] = await Promise.all([
+    playApiFetch(playToken, `${REPORTING_BASE}/errorIssues:search?pageSize=25`).catch(capturePlayErr),
+    playApiFetch(playToken, `${REPORTING_BASE}/anomalies`).catch(capturePlayErr),
+    playApiFetch(playToken, `${ANDROID_PUBLISHER_BASE}/reviews`).catch(capturePlayErr)
+  ]);
+
+  const gcloudToken = tryMintGcloudAccessToken();
+  let crashlytics = { available: false, note: 'gcloud CLI not signed in — skipped Firebase Crashlytics query' };
+  let bigQuery = { available: false, note: 'gcloud CLI not signed in — skipped BigQuery dataset query' };
+  const [ga4Data, crashData, bqData] = await Promise.all([
+    queryGa4PropertyTelemetry(playToken, flags['ga-property'], { startIso, endIso }),
+    gcloudToken
+      ? Promise.all([
+          queryCrashlyticsEdition(gcloudToken, FIREBASE_APP_IDS.playStore, startIso, endIso),
+          queryCrashlyticsEdition(gcloudToken, FIREBASE_APP_IDS.direct, startIso, endIso)
+        ])
+      : Promise.resolve(null),
+    gcloudToken ? queryBigQueryDatasetsAndGa4Summary(gcloudToken, { startIso, endIso }) : Promise.resolve(null)
+  ]);
+  if (crashData) {
+    crashlytics = {
+      available: Boolean(crashData[0]?.available && crashData[1]?.available),
+      playStore: crashData[0],
+      direct: crashData[1]
+    };
+  }
+  if (bqData) {
+    bigQuery = bqData;
+  }
+  const ga4 = ga4Data;
+
+  const googlePlay = summarizeGooglePlayTelemetry({
+    storeHtmlOk: storeHtmlResult.ok,
+    storeHtmlStatus: storeHtmlResult.status,
+    storeHtmlError: storeHtmlResult.error,
+    downloadBuckets,
+    reviewsResp: reviews,
+    errorIssuesResp: errorIssues,
+    anomaliesResp: anomalies
+  });
+
+  const githubDirectReleases = ghReleasesResult.ok
+    ? { available: true, ...summarizeGithubReleaseDownloads(ghReleasesResult.releases) }
+    : {
+        available: false,
+        status: ghReleasesResult.status,
+        error: ghReleasesResult.error,
+        totalHumanApkDownloads: null,
+        totalAutomatedSha256Fetches: null
+      };
+
+  const health = evaluateTelemetryAuditHealth({
+    googlePlay,
+    githubDirectReleases,
+    firebaseCrashlytics: crashlytics,
+    bigQuerySandbox: bigQuery,
+    googleAnalytics4: ga4
+  });
+
+  if (health.exitCode !== 0 && !flags['allow-partial']) {
+    process.exitCode = health.exitCode;
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        status: health.status,
+        degradedSources: health.degradedSources,
+        pendingSources: health.pendingSources,
+        window: { days, startIso, endIso },
+        googlePlay,
+        githubDirectReleases,
+        firebaseCrashlytics: crashlytics,
+        bigQuerySandbox: bigQuery,
+        googleAnalytics4: ga4
+      },
+      null,
+      2
+    )
+  );
 }
 
 async function cmdUploadInternal(flags) {
@@ -1072,6 +1702,9 @@ async function main() {
     case 'status':
       await cmdStatus();
       break;
+    case 'telemetry':
+      await cmdTelemetry(flags);
+      break;
     case 'vitals':
       await cmdVitals();
       break;
@@ -1109,6 +1742,7 @@ async function main() {
       console.log(`Usage: node scripts/play-publish.mjs <command> [flags]
 Commands:
   status                                    Read-only Play Console track & listing status (0 mutations)
+  telemetry [--days=30] [--ga-property=ID]  Unified Play Vitals + Crashlytics + GA4 + GitHub download audit
   smoke [--version=vX.Y.Z] [--version-code] Post-release 4-gate smoke regression across Play + motisko.com
   vitals                                    Read-only Android Vitals crash & ANR rate sets
   reviews                                   Read-only Google Play user reviews
