@@ -1211,6 +1211,14 @@ private fun PlayerScoreRow(
         if (hasBall) {
           PlayerMicroDriveStrip(
             game = game,
+            showSituationHeader = true,
+            modifier = Modifier.fillMaxWidth()
+          )
+        } else if (isDefendingField && expandInlineDetails) {
+          PlayerMicroDriveStrip(
+            game = game,
+            showSituationHeader = true,
+            isDefensiveView = true,
             modifier = Modifier.fillMaxWidth()
           )
         }
@@ -1636,6 +1644,10 @@ private fun PlayerScoringDetailsCard(
     game = game,
     gameSecondsRemaining = playerScore.gameSecondsRemaining
   )
+  val isDefense = player?.isDefensiveSide == true
+  val isKickoffBreak = game?.fieldSituation == LiveFieldSituation.KICKOFF_PENDING
+  val hasBall = player != null && game != null && game.phase == GamePhase.LIVE && !isKickoffBreak && !isDefense && game.possessionTeam == player.team
+  val isDefendingField = player != null && game != null && game.phase == GamePhase.LIVE && !isKickoffBreak && isDefense && game.possessionTeam != null && game.possessionTeam != player.team
   val teamAccent = Color(player?.team?.primaryColorHex ?: 0xFF334155)
 
   Column(
@@ -1722,6 +1734,17 @@ private fun PlayerScoringDetailsCard(
           )
         }
       }
+    }
+
+    if (game != null && (hasBall || isDefendingField)) {
+      PlayerMicroDriveStrip(
+        game = game,
+        showSituationHeader = true,
+        isDefensiveView = isDefendingField,
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 8.dp, vertical = 4.dp)
+      )
     }
 
     HorizontalDivider(color = ext.cardBorder.copy(alpha = 0.55f))

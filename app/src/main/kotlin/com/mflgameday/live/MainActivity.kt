@@ -87,10 +87,12 @@ class MainActivity : ComponentActivity() {
     val app = application as MflGameDayApp
     val coordinator = app.coordinator
     val updateController = app.updateController
+    val reviewController = app.reviewController
 
     setContent {
       val uiState by coordinator.uiState.collectAsStateWithLifecycle()
       val updateUiState by updateController.uiState.collectAsStateWithLifecycle()
+      val reviewPromptState by reviewController.state.collectAsStateWithLifecycle()
 
       val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -136,8 +138,12 @@ class MainActivity : ComponentActivity() {
             uiState = uiState,
             coordinator = coordinator,
             updateUiState = updateUiState,
+            reviewPromptState = reviewPromptState,
             onApplyAppUpdate = { updateController.onPrimaryBannerAction(this@MainActivity) },
             onDismissAppUpdate = { updateController.onDismissBanner() },
+            onRateApp = { reviewController.onRateAppTapped(this@MainActivity, fromSettings = false) },
+            onSendFeedback = { reviewController.onSendFeedbackTapped(this@MainActivity, fromSettings = false) },
+            onDismissReviewPrompt = { reviewController.onDismissBanner() },
             onRequestNotificationPermission = {
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)

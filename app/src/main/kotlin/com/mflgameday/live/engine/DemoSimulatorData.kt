@@ -3,6 +3,9 @@ package com.mflgameday.live.engine
 import com.mflgameday.live.data.RawMflFranchiseLive
 import com.mflgameday.live.data.RawMflMatchup
 import com.mflgameday.live.data.RawMflPlayerScore
+import com.mflgameday.live.model.DriveSegmentKind
+import com.mflgameday.live.model.DriveTrailSegment
+import com.mflgameday.live.model.DriveTrailSnapshot
 import com.mflgameday.live.model.FantasyPlayer
 import com.mflgameday.live.model.FranchiseInfo
 import com.mflgameday.live.model.GameEvent
@@ -198,7 +201,16 @@ object DemoSimulatorData {
       yardLine = 94,
       lastPlayText = "B.Irving right guard to TB 6 for 4 yards.",
       venue = "Ford Field",
-      broadcast = "FOX"
+      broadcast = "FOX",
+      currentDrive = DriveTrailSnapshot(
+        teamEspnId = "27",
+        originText = "TB 2",
+        originProgressFraction = 0.02f,
+        description = "1 play, 4 yards, 0:28",
+        segments = listOf(
+          DriveTrailSegment(0.02f, 0.06f, DriveSegmentKind.RUN, yards = 4)
+        )
+      )
     ),
     NflGameState(
       id = "G_MIA_BUF",
@@ -215,7 +227,21 @@ object DemoSimulatorData {
       yardLine = 5,
       lastPlayText = "J.Allen pass short right to K.Shakir pushed ob at MIA 5 for 14 yards.",
       venue = "Highmark Stadium",
-      broadcast = "CBS"
+      broadcast = "CBS",
+      currentDrive = DriveTrailSnapshot(
+        teamEspnId = "2",
+        originText = "BUF 24",
+        originProgressFraction = 0.24f,
+        description = "7 plays, 71 yards, 3:42",
+        segments = listOf(
+          DriveTrailSegment(0.24f, 0.31f, DriveSegmentKind.RUN, yards = 7),
+          DriveTrailSegment(0.31f, 0.54f, DriveSegmentKind.PASS, yards = 23),
+          DriveTrailSegment(0.54f, 0.49f, DriveSegmentKind.LOSS_OR_PENALTY, yards = -5),
+          DriveTrailSegment(0.49f, 0.72f, DriveSegmentKind.PASS, yards = 23),
+          DriveTrailSegment(0.72f, 0.81f, DriveSegmentKind.RUN, yards = 9),
+          DriveTrailSegment(0.81f, 0.95f, DriveSegmentKind.PASS, yards = 14)
+        )
+      )
     ),
     NflGameState(
       id = "G_PHI_DAL",
@@ -232,7 +258,20 @@ object DemoSimulatorData {
       yardLine = 14,
       lastPlayText = "D.Prescott pass deep left to C.Lamb to PHI 14 for 29 yards.",
       venue = "AT&T Stadium",
-      broadcast = "CBS"
+      broadcast = "CBS",
+      currentDrive = DriveTrailSnapshot(
+        teamEspnId = "6",
+        originText = "DAL 30",
+        originProgressFraction = 0.30f,
+        description = "5 plays, 56 yards, 2:19",
+        segments = listOf(
+          DriveTrailSegment(0.30f, 0.35f, DriveSegmentKind.RUN, yards = 5),
+          DriveTrailSegment(0.35f, 0.35f, DriveSegmentKind.INCOMPLETE, yards = 0),
+          DriveTrailSegment(0.35f, 0.52f, DriveSegmentKind.PASS, yards = 17),
+          DriveTrailSegment(0.52f, 0.57f, DriveSegmentKind.RUN, yards = 5),
+          DriveTrailSegment(0.57f, 0.86f, DriveSegmentKind.PASS, yards = 29)
+        )
+      )
     ),
     NflGameState(
       id = "G_SF_SEA",
@@ -248,7 +287,20 @@ object DemoSimulatorData {
       possessionText = "SEA 38",
       yardLine = 38,
       venue = "Lumen Field",
-      broadcast = "FOX"
+      broadcast = "FOX",
+      currentDrive = DriveTrailSnapshot(
+        teamEspnId = "25",
+        originText = "SF 18",
+        originProgressFraction = 0.18f,
+        description = "6 plays, 44 yards, 2:54",
+        segments = listOf(
+          DriveTrailSegment(0.18f, 0.27f, DriveSegmentKind.RUN, yards = 9),
+          DriveTrailSegment(0.27f, 0.44f, DriveSegmentKind.PASS, yards = 17),
+          DriveTrailSegment(0.44f, 0.58f, DriveSegmentKind.PASS, yards = 14),
+          DriveTrailSegment(0.58f, 0.62f, DriveSegmentKind.RUN, yards = 4),
+          DriveTrailSegment(0.62f, 0.62f, DriveSegmentKind.INCOMPLETE, yards = 0)
+        )
+      )
     ),
     NflGameState(
       id = "G_LAR_ARI",

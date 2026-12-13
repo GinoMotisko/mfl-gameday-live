@@ -20,6 +20,7 @@
  *
  * Usage:
  *   node scripts/play-publish.mjs status
+ *   node scripts/play-publish.mjs telemetry [--days=30] [--ga-property=<ID>]
  *   node scripts/play-publish.mjs vitals
  *   node scripts/play-publish.mjs reviews
  *   node scripts/play-publish.mjs validate-bundle --aab=app/build/outputs/bundle/playStoreRelease/app-playStore-release.aab
@@ -30,7 +31,7 @@
  *   node scripts/play-publish.mjs sync-graphics --dir=<2-App-Bundle-And-Store-Graphics> [--dry-run]
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,6 +41,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 export const PACKAGE_NAME = 'com.motiskoventures.gameday';
+export const DIRECT_PACKAGE_NAME = 'com.mflgameday.live';
+export const FIREBASE_PROJECT_ID = 'motisko-gameday-play-api';
+export const FIREBASE_PROJECT_NUMBER = '891183575554';
+export const DEFAULT_GA4_PROPERTY_ID = '569551036';
+export const FIREBASE_APP_IDS = {
+  playStore: '1:891183575554:android:2475aef73144c43bd9ed1b',
+  direct: '1:891183575554:android:fefec3677c9436b6d9ed1b'
+};
 export const EXPECTED_CERT_SHA256 = '4FFDDDA61399A4B04CF9A530AD68727F702D6DBBF6754107500265A7E2E350EB';
 export const OP_VAULT_NAME = 'GameDay';
 export const OP_DOCUMENT_TITLE = 'Google Play Publisher Service Account';
@@ -437,6 +446,307 @@ async function cmdReviews() {
   const { accessToken } = await mintGooglePlayAccessToken();
   const reviews = await playApiFetch(accessToken, `${ANDROID_PUBLISHER_BASE}/reviews`);
   console.log(JSON.stringify(reviews, null, 2));
+}
+
+/**
+ * Pure aggregator separating human GitHub `.apk` downloads from automated `.apk.sha256` checksum fetches,
+ * and summarizing Crashlytics + Play Vitals + GA4 device/OS/session telemetry.
+ */
+export function summarizeGithubReleaseDownloads(releases = []) {
+  let totalApkDownloads = 0;
+  let totalSha256Fetches = 0;
+  const byRelease = releases.map((rel) => {
+    let apkDownloads = 0;
+    let sha256Fetches = 0;
+    for (const asset of rel.assets || []) {
+      const name = String(asset?.name || '');
+      const count = Number(asset?.download_count || 0);
+      if (name.endsWith('.apk')) {
+        apkDownloads += count;
+      } else if (name.endsWith('.sha256')) {
+        sha256Fetches += count;
+      }
+    }
+    totalApkDownloads += apkDownloads;
+    totalSha256Fetches += sha256Fetches;
+    return {
+      tag: rel.tag_name,
+      publishedAt: rel.published_at,
+      apkDownloads,
+      sha256ChecksumFetches: sha256Fetches
+    };
+  });
+  return {
+    releaseCount: releases.length,
+    totalHumanApkDownloads: totalApkDownloads,
+    totalAutomatedSha256Fetches: totalSha256Fetches,
+    latestRelease: byRelease[0] || null,
+    recentReleases: byRelease.slice(0, 6)
+  };
+}
+
+function tryMintGcloudAccessToken() {
+  const winSdkBin = path.join(
+    process.env.LOCALAPPDATA || '',
+    'Google',
+    'Cloud SDK',
+    'google-cloud-sdk',
+    'bin',
+    'gcloud.cmd'
+  );
+  const cmd = process.platform === 'win32' && fs.existsSync(winSdkBin) ? `"${winSdkBin}" auth print-access-token` : 'gcloud auth print-access-token';
+  try {
+    const out = execSync(cmd, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 10000
+    }).trim();
+    if (out) return out;
+  } catch {}
+  return null;
+}
+
+async function queryCrashlyticsEdition(gcloudToken, appId, startIso, endIso) {
+  const encApp = encodeURIComponent(appId);
+  const base = `https://firebasecrashlytics.googleapis.com/v1alpha/projects/${FIREBASE_PROJECT_NUMBER}/apps/${encApp}/reports`;
+  const headers = {
+    Authorization: `Bearer ${gcloudToken}`,
+    'x-goog-user-project': FIREBASE_PROJECT_ID
+  };
+  const getRep = async (name, extra = {}) => {
+    const qs = new URLSearchParams({
+      'filter.interval.startTime': startIso,
+      'filter.interval.endTime': endIso,
+      ...extra
+    });
+    const res = await fetch(`${base}/${name}?${qs}`, { headers });
+    const json = await res.json().catch(() => null);
+    return { status: res.status, data: json };
+  };
+
+  const [summary, versions, devices, oses, fatalIssues, nonFatalIssues, anrIssues] = await Promise.all([
+    getRep('appSummary'),
+    getRep('topVersions', { pageSize: '10' }),
+    getRep('topAndroidDevices', { pageSize: '10' }),
+    getRep('topOperatingSystems', { pageSize: '10' }),
+    getRep('topIssues', { 'filter.issue.errorTypes': 'FATAL', pageSize: '10' }),
+    getRep('topIssues', { 'filter.issue.errorTypes': 'NON_FATAL', pageSize: '10' }),
+    getRep('topIssues', { 'filter.issue.errorTypes': 'ANR', pageSize: '10' })
+  ]);
+
+  if (summary.status === 404) {
+    return {
+      initialized: false,
+      note: 'No v1.3.2+ Crashlytics session heartbeat received for this flavor yet.'
+    };
+  }
+  const m = summary.data?.groups?.[0]?.metrics?.[0] || {};
+  return {
+    initialized: summary.status === 200,
+    totalUsersCount: Number(m.totalUsersCount || 0),
+    totalSessionsCount: Number(m.totalSessionsCount || 0),
+    crashFreeUsersPercentage: m.crashFreeUsersPercentage ?? 100,
+    crashFreeSessionsPercentage: m.crashFreeSessionsPercentage ?? 100,
+    errorEventsCount: Number(m.eventsCount || 0),
+    fatalIssueGroups: fatalIssues.data?.groups || [],
+    nonFatalIssueGroups: nonFatalIssues.data?.groups || [],
+    anrIssueGroups: anrIssues.data?.groups || [],
+    errorDevices: devices.data?.groups || [],
+    errorOperatingSystems: oses.data?.groups || [],
+    errorVersions: versions.data?.groups || []
+  };
+}
+
+async function queryGa4PropertyTelemetry(analyticsBearerToken, explicitPropertyId, days) {
+  const propertyId = String(explicitPropertyId || DEFAULT_GA4_PROPERTY_ID).replace(/^properties\//, '');
+  const headers = {
+    Authorization: `Bearer ${analyticsBearerToken}`,
+    'Content-Type': 'application/json'
+  };
+
+  const runReport = async (dimensions, metrics) => {
+    const res = await fetch(`https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        dateRanges: [{ startDate: `${days}daysAgo`, endDate: 'today' }],
+        dimensions: dimensions.map((name) => ({ name })),
+        metrics: metrics.map((name) => ({ name })),
+        limit: 25
+      })
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok) return { status: res.status, error: json?.error?.message || 'GA4 query failed' };
+    return {
+      status: 200,
+      rows: (json?.rows || []).map((r) => ({
+        dimensions: (r.dimensionValues || []).map((d) => d.value),
+        metrics: (r.metricValues || []).map((m) => m.value)
+      }))
+    };
+  };
+
+  const [totals, byDevice, byOs, byVersion, byEvent] = await Promise.all([
+    runReport(['streamName'], ['activeUsers', 'sessions', 'newUsers', 'eventCount']),
+    runReport(['mobileDeviceBranding', 'mobileDeviceMarketingName', 'mobileDeviceModel'], ['activeUsers', 'sessions']),
+    runReport(['operatingSystemWithVersion'], ['activeUsers', 'sessions']),
+    runReport(['appVersion'], ['activeUsers', 'sessions']),
+    runReport(['eventName'], ['eventCount', 'totalUsers'])
+  ]);
+
+  return {
+    linked: true,
+    propertyId,
+    totalsByStream: totals,
+    devices: byDevice,
+    operatingSystems: byOs,
+    appVersions: byVersion,
+    events: byEvent
+  };
+}
+
+async function queryBigQueryDatasetsAndGa4Summary(gcloudToken) {
+  const headers = {
+    Authorization: `Bearer ${gcloudToken}`,
+    'x-goog-user-project': FIREBASE_PROJECT_ID,
+    'Content-Type': 'application/json'
+  };
+  const dsRes = await fetch(
+    `https://bigquery.googleapis.com/bigquery/v2/projects/${FIREBASE_PROJECT_ID}/datasets`,
+    { headers: { Authorization: `Bearer ${gcloudToken}`, 'x-goog-user-project': FIREBASE_PROJECT_ID } }
+  );
+  if (!dsRes.ok) {
+    return { status: dsRes.status };
+  }
+  const dsJson = await dsRes.json().catch(() => null);
+  const datasetIds = (dsJson?.datasets || []).map((d) => d.datasetReference?.datasetId).filter(Boolean);
+  const gaDataset = datasetIds.find((id) => id.startsWith('analytics_'));
+  let ga4BigQueryBreakdown = null;
+
+  if (gaDataset) {
+    const sql = `
+      SELECT
+        app_info.id AS package_name,
+        app_info.version AS app_version,
+        device.mobile_brand_name AS brand,
+        device.mobile_marketing_name AS marketing_name,
+        device.mobile_model_name AS model,
+        device.operating_system_version AS os_version,
+        COUNT(DISTINCT user_pseudo_id) AS users,
+        COUNTIF(event_name = 'session_start') AS sessions,
+        COUNTIF(event_name = 'first_open') AS first_opens
+      FROM \`${FIREBASE_PROJECT_ID}.${gaDataset}.events_*\`
+      GROUP BY 1, 2, 3, 4, 5, 6
+      ORDER BY sessions DESC
+      LIMIT 25
+    `;
+    const qRes = await fetch(
+      `https://bigquery.googleapis.com/bigquery/v2/projects/${FIREBASE_PROJECT_ID}/queries`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ query: sql, useLegacySql: false, timeoutMs: 10000 })
+      }
+    );
+    const qJson = await qRes.json().catch(() => null);
+    if (qRes.ok && qJson?.rows) {
+      const cols = (qJson.schema?.fields || []).map((f) => f.name);
+      ga4BigQueryBreakdown = qJson.rows.map((r) => {
+        const obj = {};
+        (r.f || []).forEach((cell, i) => {
+          obj[cols[i] || `col_${i}`] = cell.v;
+        });
+        return obj;
+      });
+    } else {
+      ga4BigQueryBreakdown = {
+        note: 'BigQuery GA4 daily export linked; first events_YYYYMMDD table populates on overnight UTC export.'
+      };
+    }
+  } else {
+    ga4BigQueryBreakdown = {
+      note: 'BigQuery GA4 daily export linked in Firebase; dataset analytics_569551036 materializes on first overnight UTC export.'
+    };
+  }
+
+  return {
+    linkedDatasets: datasetIds,
+    ga4BigQueryBreakdown
+  };
+}
+
+async function cmdTelemetry(flags) {
+  const days = Math.max(1, Math.min(90, Number(flags.days || 30) || 30));
+  const now = new Date();
+  const start = new Date(now.getTime() - days * 24 * 3600 * 1000);
+  const startIso = start.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const endIso = now.toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  const [{ accessToken: playToken }, storeHtmlResp, ghReleasesResp] = await Promise.all([
+    mintGooglePlayAccessToken({
+      scopes: [
+        'https://www.googleapis.com/auth/androidpublisher',
+        'https://www.googleapis.com/auth/playdeveloperreporting',
+        'https://www.googleapis.com/auth/analytics.readonly'
+      ]
+    }),
+    fetch(`${PUBLIC_STORE_URL}&hl=en_US&gl=US`),
+    fetch('https://api.github.com/repos/GinoMotisko/mfl-gameday-live/releases?per_page=30', {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'gameday-play-publish-telemetry' }
+    })
+  ]);
+
+  const storeHtml = await storeHtmlResp.text();
+  const downloadBuckets = [...new Set([...storeHtml.matchAll(/"([0-9][0-9,]*\+)"/g)].map((m) => m[1]))];
+  const ghReleases = ghReleasesResp.ok ? await ghReleasesResp.json() : [];
+
+  const [errorIssues, anomalies, reviews] = await Promise.all([
+    playApiFetch(playToken, `${REPORTING_BASE}/errorIssues:search?pageSize=25`).catch((e) => ({ error: e.message })),
+    playApiFetch(playToken, `${REPORTING_BASE}/anomalies`).catch((e) => ({ error: e.message })),
+    playApiFetch(playToken, `${ANDROID_PUBLISHER_BASE}/reviews`).catch((e) => ({ error: e.message }))
+  ]);
+
+  const gcloudToken = tryMintGcloudAccessToken();
+  let crashlytics = { note: 'gcloud CLI not signed in — skipped Firebase Crashlytics query' };
+  let bigQuery = { note: 'gcloud CLI not signed in — skipped BigQuery dataset query' };
+  const [ga4Data, crashData, bqData] = await Promise.all([
+    queryGa4PropertyTelemetry(playToken, flags['ga-property'], days),
+    gcloudToken
+      ? Promise.all([
+          queryCrashlyticsEdition(gcloudToken, FIREBASE_APP_IDS.playStore, startIso, endIso),
+          queryCrashlyticsEdition(gcloudToken, FIREBASE_APP_IDS.direct, startIso, endIso)
+        ])
+      : Promise.resolve(null),
+    gcloudToken ? queryBigQueryDatasetsAndGa4Summary(gcloudToken) : Promise.resolve(null)
+  ]);
+  if (crashData) {
+    crashlytics = { playStore: crashData[0], direct: crashData[1] };
+  }
+  if (bqData) {
+    bigQuery = bqData;
+  }
+  const ga4 = ga4Data;
+
+  console.log(
+    JSON.stringify(
+      {
+        window: { days, startIso, endIso },
+        googlePlay: {
+          packageName: PACKAGE_NAME,
+          publicDownloadBucket: downloadBuckets[0] || 'unknown',
+          publicReviewsCount: (reviews?.reviews || []).length,
+          vitalsErrorIssuesCount: (errorIssues?.errorIssues || []).length,
+          vitalsAnomaliesCount: (anomalies?.anomalies || []).length
+        },
+        githubDirectReleases: summarizeGithubReleaseDownloads(Array.isArray(ghReleases) ? ghReleases : []),
+        firebaseCrashlytics: crashlytics,
+        bigQuerySandbox: bigQuery,
+        googleAnalytics4: ga4
+      },
+      null,
+      2
+    )
+  );
 }
 
 async function cmdUploadInternal(flags) {
@@ -1072,6 +1382,9 @@ async function main() {
     case 'status':
       await cmdStatus();
       break;
+    case 'telemetry':
+      await cmdTelemetry(flags);
+      break;
     case 'vitals':
       await cmdVitals();
       break;
@@ -1109,6 +1422,7 @@ async function main() {
       console.log(`Usage: node scripts/play-publish.mjs <command> [flags]
 Commands:
   status                                    Read-only Play Console track & listing status (0 mutations)
+  telemetry [--days=30] [--ga-property=ID]  Unified Play Vitals + Crashlytics + GA4 + GitHub download audit
   smoke [--version=vX.Y.Z] [--version-code] Post-release 4-gate smoke regression across Play + motisko.com
   vitals                                    Read-only Android Vitals crash & ANR rate sets
   reviews                                   Read-only Google Play user reviews

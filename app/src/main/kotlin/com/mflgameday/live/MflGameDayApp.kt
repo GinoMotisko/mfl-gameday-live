@@ -8,6 +8,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.mflgameday.live.diagnostics.DiagnosticsLogger
 import com.mflgameday.live.diagnostics.GameDayTelemetry
+import com.mflgameday.live.review.ReviewPromptController
 import com.mflgameday.live.service.GameDayCoordinator
 import com.mflgameday.live.update.AppUpdateController
 import com.mflgameday.live.update.FlavorUpdateControllerFactory
@@ -17,6 +18,8 @@ class MflGameDayApp : Application(), ImageLoaderFactory {
     private set
   lateinit var updateController: AppUpdateController
     private set
+  lateinit var reviewController: ReviewPromptController
+    private set
 
   override fun onCreate() {
     super.onCreate()
@@ -24,6 +27,7 @@ class MflGameDayApp : Application(), ImageLoaderFactory {
     GameDayTelemetry.install(this)
     coordinator = GameDayCoordinator(this)
     updateController = FlavorUpdateControllerFactory.create(this)
+    reviewController = ReviewPromptController(this)
   }
 
   override fun newImageLoader(): ImageLoader {

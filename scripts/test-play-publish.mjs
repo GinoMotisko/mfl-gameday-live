@@ -13,6 +13,7 @@ import {
   enforceReviewQueueSafetyGate,
   evaluateSmokeGate,
   parseArgs,
+  summarizeGithubReleaseDownloads,
   validateRolloutFraction,
   validateUpdatePriority,
   verifyAabBundleIntegrity,
@@ -314,6 +315,31 @@ async function runTests() {
   } finally {
     fs.rmSync(tmpKit, { recursive: true, force: true });
   }
+
+  // 6b. summarizeGithubReleaseDownloads separates human .apk downloads from automated .sha256 checksum fetches
+  const ghSummary = summarizeGithubReleaseDownloads([
+    {
+      tag_name: 'v1.3.7',
+      published_at: '2026-11-29T20:56:29Z',
+      assets: [
+        { name: 'MFL-GameDay-Live.apk', download_count: 3 },
+        { name: 'MFL-GameDay-Live-v1.3.7.apk', download_count: 1 },
+        { name: 'MFL-GameDay-Live-v1.3.7.apk.sha256', download_count: 19 }
+      ]
+    },
+    {
+      tag_name: 'v1.3.6',
+      published_at: '2026-11-28T00:55:46Z',
+      assets: [
+        { name: 'MFL-GameDay-Live.apk', download_count: 5 },
+        { name: 'MFL-GameDay-Live-v1.3.6.apk.sha256', download_count: 13 }
+      ]
+    }
+  ]);
+  assert.equal(ghSummary.totalHumanApkDownloads, 9);
+  assert.equal(ghSummary.totalAutomatedSha256Fetches, 32);
+  assert.equal(ghSummary.latestRelease.apkDownloads, 4);
+  assert.equal(ghSummary.latestRelease.sha256ChecksumFetches, 19);
 
   // 7. Keyless CI & Local AAB structure + embedded R8 proguard.map check (plus RSA-2048 cert when signed locally)
   const localAab = path.join(REPO_ROOT, 'app', 'build', 'outputs', 'bundle', 'playStoreRelease', 'app-playStore-release.aab');

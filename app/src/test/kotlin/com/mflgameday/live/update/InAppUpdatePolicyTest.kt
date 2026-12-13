@@ -1,5 +1,9 @@
 package com.mflgameday.live.update
 
+import com.mflgameday.live.diagnostics.TelemetrySnapshot
+import com.mflgameday.live.model.GameDaySettings
+import com.mflgameday.live.model.OperatingMode
+import com.mflgameday.live.review.InAppReviewPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -207,6 +211,179 @@ class InAppUpdatePolicyTest {
         remoteVersion = "v1.4.0",
         dismissedVersion = "v1.4.0",
         dismissedAtMillis = now - 3_600_000L,
+        nowMillis = now
+      )
+    )
+  }
+
+  @Test
+  fun inAppReviewPolicy_triggersOnlyAfterHealthyCrashFreeSessionsAndRespectsSnoozeAndSpeechGuards() {
+    val now = 1_800_000_000_000L
+    val activeSettings = GameDaySettings(
+      operatingMode = OperatingMode.MFL_AND_NFL_LIVE,
+      hasCompletedQuickTour = true
+    )
+    val healthyTel = TelemetrySnapshot(
+      sessionsStarted = 4L,
+      crashCount = 0L,
+      espnPollsOk = 40L,
+      espnPollsFailed = 1L,
+      ttsAnnouncementsSpoken = 8L
+    )
+
+    // 1. Healthy 4th session with 8 spoken calls, 0 crashes, idle speech -> surfaces non-gating banner
+    assertTrue(
+      InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+        settings = activeSettings,
+        telemetry = healthyTel,
+        isNetworkAvailable = true,
+        warningMessage = null,
+        isSpeakingNow = false,
+        hasActiveCelebrationBanner = false,
+        hasActiveUpdateBanner = false,
+        hasCompletedReviewOrFeedback = false,
+        dismissCount = 0,
+        lastDismissedAtMillis = 0L,
+        dismissedThisProcess = false,
+        nowMillis = now
+      )
+    )
+
+    // 2. Too early (< 3 sessions or < 5 spoken calls) -> suppressed
+    assertFalse(
+      InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+        settings = activeSettings,
+        telemetry = healthyTel.copy(sessionsStarted = 2L),
+        isNetworkAvailable = true,
+        warningMessage = null,
+        isSpeakingNow = false,
+        hasActiveCelebrationBanner = false,
+        hasActiveUpdateBanner = false,
+        hasCompletedReviewOrFeedback = false,
+        dismissCount = 0,
+        lastDismissedAtMillis = 0L,
+        dismissedThisProcess = false,
+        nowMillis = now
+      )
+    )
+
+    // 3. Active TTS speech, prior crash, or feed warning -> suppressed so we never annoy frustrated/listening users
+    assertFalse(
+      InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+        settings = activeSettings,
+        telemetry = healthyTel,
+        isNetworkAvailable = true,
+        warningMessage = null,
+        isSpeakingNow = true,
+        hasActiveCelebrationBanner = false,
+        hasActiveUpdateBanner = false,
+        hasCompletedReviewOrFeedback = false,
+        dismissCount = 0,
+        lastDismissedAtMillis = 0L,
+        dismissedThisProcess = false,
+        nowMillis = now
+      )
+    )
+    assertFalse(
+      InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+        settings = activeSettings,
+        telemetry = healthyTel.copy(crashCount = 1L),
+        isNetworkAvailable = true,
+        warningMessage = null,
+        isSpeakingNow = false,
+        hasActiveCelebrationBanner = false,
+        hasActiveUpdateBanner = false,
+        hasCompletedReviewOrFeedback = false,
+        dismissCount = 0,
+        lastDismissedAtMillis = 0L,
+        dismissedThisProcess = false,
+        nowMillis = now
+      )
+    )
+
+    // 4. Snoozed 10 days ago (< 45d) -> suppressed; > 45d with dismissCount=1 -> allowed; dismissCount=2 -> permanent stop
+    assertFalse(
+      InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+        settings = activeSettings,
+        telemetry = healthyTel,
+        isNetworkAvailable = true,
+        warningMessage = null,
+        isSpeakingNow = false,
+        hasActiveCelebrationBanner = false,
+        hasActiveUpdateBanner = false,
+        hasCompletedReviewOrFeedback = false,
+        dismissCount = 1,
+        lastDismissedAtMillis = now - 10L * 24 * 3600_000L,
+        dismissedThisProcess = false,
+        nowMillis = now
+      )
+    )
+    assertTrue(
+      InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+        settings = activeSettings,
+        telemetry = healthyTel,
+        isNetworkAvailable = true,
+        warningMessage = null,
+        isSpeakingNow = false,
+        hasActiveCelebrationBanner = false,
+        hasActiveUpdateBanner = false,
+        hasCompletedReviewOrFeedback = false,
+        dismissCount = 1,
+        lastDismissedAtMillis = now - InAppReviewPolicy.SNOOZE_DURATION_MILLIS - 1_000L,
+        dismissedThisProcess = false,
+        nowMillis = now
+      )
+    )
+    assertFalse(
+      InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+        settings = activeSettings,
+        telemetry = healthyTel,
+        isNetworkAvailable = true,
+        warningMessage = null,
+        isSpeakingNow = false,
+        hasActiveCelebrationBanner = false,
+        hasActiveUpdateBanner = false,
+        hasCompletedReviewOrFeedback = false,
+        dismissCount = 2,
+        lastDismissedAtMillis = now - InAppReviewPolicy.SNOOZE_DURATION_MILLIS - 1_000L,
+        dismissedThisProcess = false,
+        nowMillis = now
+      )
+    )
+
+    // 5. Red-Team: Backward clock skew (nowMillis < lastDismissedAtMillis) must NOT bypass 45-day snooze,
+    //    and DEMO_SIMULATOR (used by first-time evaluators & Google Play reviewers) must NEVER show review prompt!
+    assertFalse(
+      "Backward clock jump must not bypass active snooze window",
+      InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+        settings = activeSettings,
+        telemetry = healthyTel,
+        isNetworkAvailable = true,
+        warningMessage = null,
+        isSpeakingNow = false,
+        hasActiveCelebrationBanner = false,
+        hasActiveUpdateBanner = false,
+        hasCompletedReviewOrFeedback = false,
+        dismissCount = 1,
+        lastDismissedAtMillis = now + 30_000L,
+        dismissedThisProcess = false,
+        nowMillis = now
+      )
+    )
+    assertFalse(
+      "DEMO_SIMULATOR mode must never interrupt evaluators or Play reviewers with a store rating banner",
+      InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+        settings = activeSettings.copy(operatingMode = OperatingMode.DEMO_SIMULATOR),
+        telemetry = healthyTel,
+        isNetworkAvailable = true,
+        warningMessage = null,
+        isSpeakingNow = false,
+        hasActiveCelebrationBanner = false,
+        hasActiveUpdateBanner = false,
+        hasCompletedReviewOrFeedback = false,
+        dismissCount = 0,
+        lastDismissedAtMillis = 0L,
+        dismissedThisProcess = false,
         nowMillis = now
       )
     )

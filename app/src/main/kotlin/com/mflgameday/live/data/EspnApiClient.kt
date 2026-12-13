@@ -1,5 +1,8 @@
 package com.mflgameday.live.data
 
+import com.mflgameday.live.model.DriveSegmentKind
+import com.mflgameday.live.model.DriveTrailSegment
+import com.mflgameday.live.model.DriveTrailSnapshot
 import com.mflgameday.live.model.GamePhase
 import com.mflgameday.live.model.LiveFieldSituation
 import com.mflgameday.live.model.LiveFieldSituationResolver
@@ -31,7 +34,8 @@ data class EspnScoreboardSnapshot(
 
 data class EspnGameSummary(
   val eventId: String,
-  val plays: List<NflPlay>
+  val plays: List<NflPlay>,
+  val currentDrive: DriveTrailSnapshot? = null
 )
 
 /**
@@ -130,6 +134,44 @@ class EspnApiClient(
         clock = clock
       )
 
+      val scoreboardDriveObj = lastPlayObj?.obj("drive")
+      val scoreboardOriginText = scoreboardDriveObj?.obj("start")?.strOrEmpty("text").orEmpty()
+      val scoreboardDriveDesc = scoreboardDriveObj?.strOrEmpty("description").orEmpty()
+      val scoreboardDriveResult = scoreboardDriveObj?.str("result").orEmpty()
+      val driveOrPlayTeamId = scoreboardDriveObj?.obj("team")?.str("id")
+        ?: lastPlayObj?.obj("team")?.str("id")
+      val lowerPlayType = lastPlayTypeText.lowercase()
+      val lowerPlayTxt = lastPlayText.lowercase()
+      val isPossessionTransitionPlay =
+        lowerPlayType.contains("punt") ||
+          lowerPlayType.contains("kickoff") ||
+          lowerPlayType.contains("interception") ||
+          lowerPlayType.contains("fumble recovery (opponent)") ||
+          lowerPlayType.contains("missed") ||
+          lowerPlayType.contains("blocked") ||
+          lowerPlayType.contains("downs") ||
+          lowerPlayType.contains("safety") ||
+          lowerPlayTxt.contains("punts ") ||
+          lowerPlayTxt.contains("intercepted")
+      val fallbackDrive = if (
+        phase == GamePhase.LIVE &&
+        fieldSituation == LiveFieldSituation.SCRIMMAGE_DRIVE &&
+        possessionEspnId != null &&
+        scoreboardDriveResult.isBlank() &&
+        !isPossessionTransitionPlay &&
+        (driveOrPlayTeamId == null || driveOrPlayTeamId == possessionEspnId) &&
+        (scoreboardOriginText.isNotBlank() || scoreboardDriveDesc.isNotBlank())
+      ) {
+        DriveTrailSnapshot(
+          teamEspnId = possessionEspnId,
+          originText = scoreboardOriginText,
+          originProgressFraction = NflGameState.parseProgressForPossessionSpot(scoreboardOriginText, possTeam),
+          description = scoreboardDriveDesc
+        )
+      } else {
+        null
+      }
+
       val broadcasts = (comp["broadcasts"] as? JsonArray)
         ?.firstOrNull()
         ?.let { it as? JsonObject }
@@ -155,7 +197,8 @@ class EspnApiClient(
           lastPlayText = lastPlayText,
           kickoffEpochMillis = parseIsoMillis(ev.str("date")),
           venue = venueName,
-          broadcast = broadcasts
+          broadcast = broadcasts,
+          currentDrive = fallbackDrive
         )
       )
     }
@@ -223,7 +266,8 @@ class EspnApiClient(
 
     val drivesObj = root.obj("drives")
     val prevDrives = (drivesObj?.get("previous") as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
-    val currentDrive = drivesObj?.obj("current")?.let { listOf(it) }.orEmpty()
+    val currentDriveObj = drivesObj?.obj("current")
+    val currentDrive = currentDriveObj?.let { listOf(it) }.orEmpty()
     val allPlayObjs = (prevDrives + currentDrive).flatMap { drive ->
       (drive["plays"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
     }
@@ -238,7 +282,85 @@ class EspnApiClient(
       .mapNotNull { p -> parsePlay(p, cleanScoringText, scoringTypeByPlayId) }
       .sortedBy { it.sequence }
 
-    return EspnGameSummary(eventId = eventId, plays = plays)
+    val parsedCurrentDrive = currentDriveObj?.let { parseCurrentDriveTrail(it) }
+
+    return EspnGameSummary(eventId = eventId, plays = plays, currentDrive = parsedCurrentDrive)
+  }
+
+  internal fun parseCurrentDriveTrail(driveObj: JsonObject): DriveTrailSnapshot? {
+    val driveTeamId = driveObj.obj("team")?.str("id")
+    val driveTeamAbbrev = driveObj.obj("team")?.str("abbreviation")
+    val driveTeam = driveTeamAbbrev?.let { NflTeam.fromEspn(it) }
+    val originText = driveObj.obj("start")?.strOrEmpty("text").orEmpty()
+    val description = driveObj.strOrEmpty("description")
+    val playObjs = (driveObj["plays"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+
+    val segments = ArrayList<DriveTrailSegment>()
+    var firstPlayOriginProgress: Float? = null
+
+    for (pObj in playObjs) {
+      val typeText = pObj.obj("type")?.strOrEmpty("text").orEmpty()
+      val lowerType = typeText.lowercase()
+      if (
+        lowerType.contains("kickoff") ||
+        lowerType.contains("timeout") ||
+        lowerType.contains("end period") ||
+        lowerType.contains("end quarter") ||
+        lowerType.contains("two-minute") ||
+        lowerType.contains("coin toss") ||
+        lowerType.contains("punt")
+      ) {
+        continue
+      }
+
+      val startObj = pObj.obj("start") ?: continue
+      val endObj = pObj.obj("end") ?: continue
+      val startTeamId = startObj.obj("team")?.str("id")
+      val endTeamId = endObj.obj("team")?.str("id")
+      if (driveTeamId != null && startTeamId != null && startTeamId != driveTeamId) continue
+      if (driveTeamId != null && endTeamId != null && endTeamId != driveTeamId) continue
+
+      val startYdsToEz = startObj.intOrNull("yardsToEndzone")?.takeIf { it in 1..99 } ?: continue
+      val endYdsToEz = endObj.intOrNull("yardsToEndzone")?.takeIf { it in 0..100 } ?: continue
+      val fromProg = ((100 - startYdsToEz) / 100f).coerceIn(0.01f, 0.99f)
+      val toProg = ((100 - endYdsToEz) / 100f).coerceIn(0.0f, 1.00f)
+
+      if (firstPlayOriginProgress == null) {
+        firstPlayOriginProgress = fromProg
+      }
+
+      val delta = toProg - fromProg
+      val isIncompletion = lowerType.contains("incompletion") || (lowerType.contains("pass") && kotlin.math.abs(delta) < 0.004f && !lowerType.contains("sack") && !lowerType.contains("penalty"))
+      val kind = when {
+        isIncompletion -> DriveSegmentKind.INCOMPLETE
+        delta < -0.004f || lowerType.contains("sack") -> DriveSegmentKind.LOSS_OR_PENALTY
+        kotlin.math.abs(delta) < 0.004f -> continue
+        lowerType.contains("pass") || lowerType.contains("reception") -> DriveSegmentKind.PASS
+        else -> DriveSegmentKind.RUN
+      }
+      segments.add(
+        DriveTrailSegment(
+          fromProgress = fromProg,
+          toProgress = toProg,
+          kind = kind,
+          yards = pObj.intOrZero("statYardage")
+        )
+      )
+    }
+
+    val resolvedOriginProgress = firstPlayOriginProgress
+      ?: NflGameState.parseProgressForPossessionSpot(originText, driveTeam)
+
+    if (originText.isBlank() && resolvedOriginProgress == null && segments.isEmpty()) {
+      return null
+    }
+    return DriveTrailSnapshot(
+      teamEspnId = driveTeamId,
+      originText = originText,
+      originProgressFraction = resolvedOriginProgress,
+      description = description,
+      segments = segments.takeLast(24)
+    )
   }
 
   private fun parsePlay(

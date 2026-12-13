@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -25,11 +26,13 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SportsFootball
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -43,6 +46,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -61,6 +65,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mflgameday.live.model.GamePhase
 import com.mflgameday.live.model.OperatingMode
+import com.mflgameday.live.review.InAppReviewPolicy
+import com.mflgameday.live.review.ReviewPromptState
 import com.mflgameday.live.service.GameDayCoordinator
 import com.mflgameday.live.service.GameDayUiState
 import com.mflgameday.live.ui.components.GameDayStatusBar
@@ -97,8 +103,12 @@ fun GameDayAppShell(
   uiState: GameDayUiState,
   coordinator: GameDayCoordinator,
   updateUiState: AppUpdateUiState = AppUpdateUiState(),
+  reviewPromptState: ReviewPromptState = ReviewPromptState(),
   onApplyAppUpdate: () -> Unit = {},
   onDismissAppUpdate: () -> Unit = {},
+  onRateApp: () -> Unit = {},
+  onSendFeedback: () -> Unit = {},
+  onDismissReviewPrompt: () -> Unit = {},
   onRequestNotificationPermission: () -> Unit
 ) {
   val ext = LocalGameDayColors.current
@@ -170,6 +180,27 @@ fun GameDayAppShell(
           updateUiState = updateUiState,
           onPrimaryAction = onApplyAppUpdate,
           onDismiss = onDismissAppUpdate
+        )
+      } else if (
+        InAppReviewPolicy.shouldSurfaceReviewAndFeedbackBanner(
+          settings = uiState.settings,
+          telemetry = uiState.telemetrySnapshot,
+          isNetworkAvailable = uiState.isNetworkAvailable,
+          warningMessage = uiState.warningMessage,
+          isSpeakingNow = uiState.isSpeakingNow,
+          hasActiveCelebrationBanner = uiState.activeBannerAlert != null,
+          hasActiveUpdateBanner = false,
+          hasCompletedReviewOrFeedback = reviewPromptState.hasCompletedReviewOrFeedback,
+          dismissCount = reviewPromptState.dismissCount,
+          lastDismissedAtMillis = reviewPromptState.lastDismissedAtMillis,
+          dismissedThisProcess = reviewPromptState.dismissedThisProcess,
+          nowMillis = System.currentTimeMillis()
+        )
+      ) {
+        ReviewAndFeedbackBannerStrip(
+          onRateApp = onRateApp,
+          onSendFeedback = onSendFeedback,
+          onDismiss = onDismissReviewPrompt
         )
       }
 
@@ -561,6 +592,114 @@ private fun AppUpdateBannerStrip(
           )
         } else {
           LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ReviewAndFeedbackBannerStrip(
+  onRateApp: () -> Unit,
+  onSendFeedback: () -> Unit,
+  onDismiss: () -> Unit
+) {
+  val ext = LocalGameDayColors.current
+  val compactPad = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+  Surface(
+    color = ext.touchdownGold.copy(alpha = if (ext.isDark) 0.14f else 0.10f),
+    modifier = Modifier.fillMaxWidth()
+  ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+      val isWide = maxWidth >= 560.dp
+      if (isWide) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Icon(
+            imageVector = Icons.Default.Star,
+            contentDescription = null,
+            tint = ext.touchdownGold,
+            modifier = Modifier.size(18.dp)
+          )
+          Text(
+            text = "Enjoying Sunday calls on GameDay Live? Leave a quick rating or send us feedback anytime.",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+          )
+          FilledTonalButton(onClick = onRateApp, contentPadding = compactPad) {
+            Text("Rate App", maxLines = 1)
+          }
+          OutlinedButton(onClick = onSendFeedback, contentPadding = compactPad) {
+            Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Feedback", maxLines = 1)
+          }
+          IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+            Icon(
+              imageVector = Icons.Default.Close,
+              contentDescription = "Dismiss review prompt",
+              tint = ext.subtleText,
+              modifier = Modifier.size(16.dp)
+            )
+          }
+        }
+      } else {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Icon(
+              imageVector = Icons.Default.Star,
+              contentDescription = null,
+              tint = ext.touchdownGold,
+              modifier = Modifier.size(17.dp)
+            )
+            Text(
+              text = "Enjoying GameDay Live? Leave a quick rating or send us feedback anytime.",
+              style = MaterialTheme.typography.labelMedium,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier.weight(1f),
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis
+            )
+            IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+              Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "Dismiss review prompt",
+                tint = ext.subtleText,
+                modifier = Modifier.size(16.dp)
+              )
+            }
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            OutlinedButton(onClick = onSendFeedback, contentPadding = compactPad) {
+              Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(14.dp))
+              Spacer(Modifier.width(4.dp))
+              Text("Feedback", maxLines = 1)
+            }
+            FilledTonalButton(onClick = onRateApp, contentPadding = compactPad) {
+              Text("Rate App", maxLines = 1)
+            }
+          }
         }
       }
     }

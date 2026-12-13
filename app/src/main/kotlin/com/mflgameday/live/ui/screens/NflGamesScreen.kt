@@ -275,7 +275,7 @@ private fun NflBroadcastCard(
       if (game.phase == GamePhase.LIVE && game.fieldProgressFraction != null) {
         GooglePinnedLinearField(
           game = game,
-          fieldHeight = 40.dp,
+          fieldHeight = 46.dp,
           modifier = Modifier.fillMaxWidth()
         )
       }
@@ -437,7 +437,7 @@ private fun GameCenterDetailDialog(
         if (game.phase == GamePhase.LIVE && game.fieldProgressFraction != null) {
           GooglePinnedLinearField(
             game = game,
-            fieldHeight = 54.dp,
+            fieldHeight = 62.dp,
             modifier = Modifier.fillMaxWidth()
           )
         } else if (game.downDistanceText.isNotBlank()) {

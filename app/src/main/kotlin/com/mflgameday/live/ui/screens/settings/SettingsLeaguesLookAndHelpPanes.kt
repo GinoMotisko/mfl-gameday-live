@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import androidx.activity.ComponentActivity
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -791,10 +794,37 @@ fun HelpSyncAndAdvancedPane(
             Spacer(Modifier.width(6.dp))
             Text("Replay Quick Tour")
           }
-          FilledTonalButton(onClick = { DiagnosticsLogger.emailSupportIntent(context) }) {
+          FilledTonalButton(
+            onClick = {
+              val act = context.findHostComponentActivity()
+              val app = context.applicationContext as? com.mflgameday.live.MflGameDayApp
+              if (act != null && app != null) {
+                app.reviewController.onRateAppTapped(act, fromSettings = true)
+              } else {
+                runCatching {
+                  context.startActivity(
+                    Intent(
+                      Intent.ACTION_VIEW,
+                      Uri.parse("https://play.google.com/store/apps/details?id=com.motiskoventures.gameday")
+                    )
+                  )
+                }
+              }
+            }
+          ) {
+            Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Rate on Google Play")
+          }
+          FilledTonalButton(onClick = { DiagnosticsLogger.emailFeedbackIntent(context) }) {
             Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Email Support")
+            Text("Send Feedback")
+          }
+          OutlinedButton(onClick = { DiagnosticsLogger.emailSupportIntent(context) }) {
+            Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Email Support + Logs")
           }
           OutlinedButton(
             onClick = {
@@ -939,7 +969,7 @@ fun HelpSyncAndAdvancedPane(
           Text("Clear Logs")
         }
       },
-      confirmButton = {
+        confirmButton = {
         Button(
           onClick = {
             DiagnosticsLogger.copyReportToClipboard(context)
@@ -951,4 +981,10 @@ fun HelpSyncAndAdvancedPane(
       }
     )
   }
+}
+
+private tailrec fun Context.findHostComponentActivity(): ComponentActivity? = when (this) {
+  is ComponentActivity -> this
+  is ContextWrapper -> baseContext.findHostComponentActivity()
+  else -> null
 }
