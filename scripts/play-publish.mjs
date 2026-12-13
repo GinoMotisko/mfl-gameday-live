@@ -657,6 +657,55 @@ async function queryCrashlyticsEdition(gcloudToken, appId, startIso, endIso) {
   });
 }
 
+export function summarizeGa4PropertyReports({ propertyId, totals, byDevice, byOs, byVersion, byEvent }) {
+  const errors = {};
+  for (const [key, rep] of [
+    ['totalsByStream', totals],
+    ['devices', byDevice],
+    ['operatingSystems', byOs],
+    ['appVersions', byVersion],
+    ['events', byEvent]
+  ]) {
+    if (!rep || rep.status !== 200) {
+      errors[key] = {
+        status: rep?.status ?? null,
+        message: rep?.error || `GA4 ${key} report failed`
+      };
+    }
+  }
+  return {
+    linked: true,
+    available: Object.keys(errors).length === 0,
+    propertyId,
+    totalsByStream: totals,
+    devices: byDevice,
+    operatingSystems: byOs,
+    appVersions: byVersion,
+    events: byEvent,
+    ...(Object.keys(errors).length > 0 ? { errors } : {})
+  };
+}
+
+export function evaluateTelemetryAuditHealth({
+  googlePlay,
+  githubDirectReleases,
+  firebaseCrashlytics,
+  bigQuerySandbox,
+  googleAnalytics4
+}) {
+  const degradedSources = [];
+  if (!googlePlay?.available) degradedSources.push('googlePlay');
+  if (!githubDirectReleases?.available) degradedSources.push('githubDirectReleases');
+  if (!firebaseCrashlytics?.available) degradedSources.push('firebaseCrashlytics');
+  if (!bigQuerySandbox?.available) degradedSources.push('bigQuerySandbox');
+  if (!googleAnalytics4?.available) degradedSources.push('googleAnalytics4');
+  return {
+    status: degradedSources.length === 0 ? 'OK' : 'DEGRADED',
+    degradedSources,
+    exitCode: degradedSources.length === 0 ? 0 : 1
+  };
+}
+
 async function queryGa4PropertyTelemetry(analyticsBearerToken, explicitPropertyId, { startIso, endIso }) {
   const propertyId = String(explicitPropertyId || DEFAULT_GA4_PROPERTY_ID).replace(/^properties\//, '');
   const startDate = startIso.slice(0, 10);
@@ -700,15 +749,7 @@ async function queryGa4PropertyTelemetry(analyticsBearerToken, explicitPropertyI
     runReport(['eventName'], ['eventCount', 'totalUsers'])
   ]);
 
-  return {
-    linked: true,
-    propertyId,
-    totalsByStream: totals,
-    devices: byDevice,
-    operatingSystems: byOs,
-    appVersions: byVersion,
-    events: byEvent
-  };
+  return summarizeGa4PropertyReports({ propertyId, totals, byDevice, byOs, byVersion, byEvent });
 }
 
 export function buildGa4BigQuerySummaryRequest({ projectId = FIREBASE_PROJECT_ID, datasetId, startIso, endIso }) {
@@ -928,21 +969,23 @@ async function cmdTelemetry(flags) {
         totalAutomatedSha256Fetches: null
       };
 
-  const degradedCoreSources = [];
-  if (!googlePlay.available) degradedCoreSources.push('googlePlay');
-  if (!githubDirectReleases.available) degradedCoreSources.push('githubDirectReleases');
-  if (gcloudToken && !crashlytics.available) degradedCoreSources.push('firebaseCrashlytics');
-  if (gcloudToken && !bigQuery.available) degradedCoreSources.push('bigQuerySandbox');
+  const health = evaluateTelemetryAuditHealth({
+    googlePlay,
+    githubDirectReleases,
+    firebaseCrashlytics: crashlytics,
+    bigQuerySandbox: bigQuery,
+    googleAnalytics4: ga4
+  });
 
-  if (degradedCoreSources.length > 0 && !flags['allow-partial']) {
-    process.exitCode = 1;
+  if (health.exitCode !== 0 && !flags['allow-partial']) {
+    process.exitCode = health.exitCode;
   }
 
   console.log(
     JSON.stringify(
       {
-        status: degradedCoreSources.length === 0 ? 'OK' : 'DEGRADED',
-        degradedCoreSources,
+        status: health.status,
+        degradedSources: health.degradedSources,
         window: { days, startIso, endIso },
         googlePlay,
         githubDirectReleases,

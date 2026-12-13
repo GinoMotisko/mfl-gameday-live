@@ -13,8 +13,10 @@ import {
   discoverStoreGraphics,
   enforceReviewQueueSafetyGate,
   evaluateSmokeGate,
+  evaluateTelemetryAuditHealth,
   parseArgs,
   summarizeCrashlyticsEditionReports,
+  summarizeGa4PropertyReports,
   summarizeGithubReleaseDownloads,
   summarizeGooglePlayTelemetry,
   validateRolloutFraction,
@@ -426,6 +428,49 @@ async function runTests() {
         endIso: '2026-12-02T00:00:00Z'
       }),
     /Invalid GA4 BigQuery dataset identifier/
+  );
+
+  // 6e. summarizeGa4PropertyReports & evaluateTelemetryAuditHealth include GA4 / gcloud failures in DEGRADED status & exit code
+  const ga4Degraded = summarizeGa4PropertyReports({
+    propertyId: '569551036',
+    totals: { status: 403, error: 'User does not have sufficient permissions for this property.' },
+    byDevice: { status: 403, error: 'Forbidden' },
+    byOs: { status: 403, error: 'Forbidden' },
+    byVersion: { status: 403, error: 'Forbidden' },
+    byEvent: { status: 403, error: 'Forbidden' }
+  });
+  assert.equal(ga4Degraded.available, false);
+  assert.equal(ga4Degraded.errors.totalsByStream.status, 403);
+
+  const healthDegraded = evaluateTelemetryAuditHealth({
+    googlePlay: { available: true },
+    githubDirectReleases: { available: true },
+    firebaseCrashlytics: { available: true },
+    bigQuerySandbox: { available: true },
+    googleAnalytics4: ga4Degraded
+  });
+  assert.equal(healthDegraded.status, 'DEGRADED');
+  assert.deepEqual(healthDegraded.degradedSources, ['googleAnalytics4']);
+  assert.equal(healthDegraded.exitCode, 1);
+
+  const ga4Ok = summarizeGa4PropertyReports({
+    propertyId: '569551036',
+    totals: { status: 200, rows: [] },
+    byDevice: { status: 200, rows: [] },
+    byOs: { status: 200, rows: [] },
+    byVersion: { status: 200, rows: [] },
+    byEvent: { status: 200, rows: [] }
+  });
+  assert.equal(ga4Ok.available, true);
+  assert.equal(
+    evaluateTelemetryAuditHealth({
+      googlePlay: { available: true },
+      githubDirectReleases: { available: true },
+      firebaseCrashlytics: { available: true },
+      bigQuerySandbox: { available: true },
+      googleAnalytics4: ga4Ok
+    }).exitCode,
+    0
   );
 
   // 7. Keyless CI & Local AAB structure + embedded R8 proguard.map check (plus RSA-2048 cert when signed locally)
