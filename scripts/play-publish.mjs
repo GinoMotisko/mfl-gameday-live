@@ -657,8 +657,10 @@ async function queryCrashlyticsEdition(gcloudToken, appId, startIso, endIso) {
   });
 }
 
-async function queryGa4PropertyTelemetry(analyticsBearerToken, explicitPropertyId, days) {
+async function queryGa4PropertyTelemetry(analyticsBearerToken, explicitPropertyId, { startIso, endIso }) {
   const propertyId = String(explicitPropertyId || DEFAULT_GA4_PROPERTY_ID).replace(/^properties\//, '');
+  const startDate = startIso.slice(0, 10);
+  const endDate = endIso.slice(0, 10);
   const headers = {
     Authorization: `Bearer ${analyticsBearerToken}`,
     'Content-Type': 'application/json'
@@ -670,7 +672,7 @@ async function queryGa4PropertyTelemetry(analyticsBearerToken, explicitPropertyI
         method: 'POST',
         headers,
         body: JSON.stringify({
-          dateRanges: [{ startDate: `${days}daysAgo`, endDate: 'today' }],
+          dateRanges: [{ startDate, endDate }],
           dimensions: dimensions.map((name) => ({ name })),
           metrics: metrics.map((name) => ({ name })),
           limit: 25
@@ -709,7 +711,54 @@ async function queryGa4PropertyTelemetry(analyticsBearerToken, explicitPropertyI
   };
 }
 
-async function queryBigQueryDatasetsAndGa4Summary(gcloudToken) {
+export function buildGa4BigQuerySummaryRequest({ projectId = FIREBASE_PROJECT_ID, datasetId, startIso, endIso }) {
+  if (!/^analytics_[0-9]+$/.test(String(datasetId || ''))) {
+    throw new Error(`Invalid GA4 BigQuery dataset identifier: ${datasetId}`);
+  }
+  const startMs = Date.parse(startIso);
+  const endMs = Date.parse(endIso);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) {
+    throw new Error(`Invalid telemetry interval: ${startIso} .. ${endIso}`);
+  }
+  const startSuffix = new Date(startMs).toISOString().slice(0, 10).replace(/-/g, '');
+  const endSuffix = new Date(endMs).toISOString().slice(0, 10).replace(/-/g, '');
+  const startMicros = String(Math.trunc(startMs * 1000));
+  const endMicros = String(Math.trunc(endMs * 1000));
+
+  const query = `
+    SELECT
+      app_info.id AS package_name,
+      app_info.version AS app_version,
+      device.mobile_brand_name AS brand,
+      device.mobile_marketing_name AS marketing_name,
+      device.mobile_model_name AS model,
+      device.operating_system_version AS os_version,
+      COUNT(DISTINCT user_pseudo_id) AS users,
+      COUNTIF(event_name = 'session_start') AS sessions,
+      COUNTIF(event_name = 'first_open') AS first_opens
+    FROM \`${projectId}.${datasetId}.events_*\`
+    WHERE _TABLE_SUFFIX BETWEEN @startSuffix AND @endSuffix
+      AND event_timestamp BETWEEN @startMicros AND @endMicros
+    GROUP BY 1, 2, 3, 4, 5, 6
+    ORDER BY sessions DESC
+    LIMIT 25
+  `;
+
+  return {
+    query,
+    useLegacySql: false,
+    timeoutMs: 10000,
+    parameterMode: 'NAMED',
+    queryParameters: [
+      { name: 'startSuffix', parameterType: { type: 'STRING' }, parameterValue: { value: startSuffix } },
+      { name: 'endSuffix', parameterType: { type: 'STRING' }, parameterValue: { value: endSuffix } },
+      { name: 'startMicros', parameterType: { type: 'INT64' }, parameterValue: { value: startMicros } },
+      { name: 'endMicros', parameterType: { type: 'INT64' }, parameterValue: { value: endMicros } }
+    ]
+  };
+}
+
+async function queryBigQueryDatasetsAndGa4Summary(gcloudToken, { startIso, endIso }) {
   const headers = {
     Authorization: `Bearer ${gcloudToken}`,
     'x-goog-user-project': FIREBASE_PROJECT_ID,
@@ -733,34 +782,24 @@ async function queryBigQueryDatasetsAndGa4Summary(gcloudToken) {
     };
   }
   const datasetIds = (dsJson?.datasets || []).map((d) => d.datasetReference?.datasetId).filter(Boolean);
-  const gaDataset = datasetIds.find((id) => id.startsWith('analytics_'));
+  const gaDataset = datasetIds.find((id) => /^analytics_[0-9]+$/.test(id));
   let ga4BigQueryBreakdown = null;
   let bqQueryAvailable = true;
 
   if (gaDataset) {
-    const sql = `
-      SELECT
-        app_info.id AS package_name,
-        app_info.version AS app_version,
-        device.mobile_brand_name AS brand,
-        device.mobile_marketing_name AS marketing_name,
-        device.mobile_model_name AS model,
-        device.operating_system_version AS os_version,
-        COUNT(DISTINCT user_pseudo_id) AS users,
-        COUNTIF(event_name = 'session_start') AS sessions,
-        COUNTIF(event_name = 'first_open') AS first_opens
-      FROM \`${FIREBASE_PROJECT_ID}.${gaDataset}.events_*\`
-      GROUP BY 1, 2, 3, 4, 5, 6
-      ORDER BY sessions DESC
-      LIMIT 25
-    `;
+    const queryPayload = buildGa4BigQuerySummaryRequest({
+      projectId: FIREBASE_PROJECT_ID,
+      datasetId: gaDataset,
+      startIso,
+      endIso
+    });
     try {
       const qRes = await fetch(
         `https://bigquery.googleapis.com/bigquery/v2/projects/${FIREBASE_PROJECT_ID}/queries`,
         {
           method: 'POST',
           headers,
-          body: JSON.stringify({ query: sql, useLegacySql: false, timeoutMs: 10000 })
+          body: JSON.stringify(queryPayload)
         }
       );
       const qJson = await qRes.json().catch(() => null);
@@ -848,14 +887,14 @@ async function cmdTelemetry(flags) {
   let crashlytics = { available: false, note: 'gcloud CLI not signed in — skipped Firebase Crashlytics query' };
   let bigQuery = { available: false, note: 'gcloud CLI not signed in — skipped BigQuery dataset query' };
   const [ga4Data, crashData, bqData] = await Promise.all([
-    queryGa4PropertyTelemetry(playToken, flags['ga-property'], days),
+    queryGa4PropertyTelemetry(playToken, flags['ga-property'], { startIso, endIso }),
     gcloudToken
       ? Promise.all([
           queryCrashlyticsEdition(gcloudToken, FIREBASE_APP_IDS.playStore, startIso, endIso),
           queryCrashlyticsEdition(gcloudToken, FIREBASE_APP_IDS.direct, startIso, endIso)
         ])
       : Promise.resolve(null),
-    gcloudToken ? queryBigQueryDatasetsAndGa4Summary(gcloudToken) : Promise.resolve(null)
+    gcloudToken ? queryBigQueryDatasetsAndGa4Summary(gcloudToken, { startIso, endIso }) : Promise.resolve(null)
   ]);
   if (crashData) {
     crashlytics = {

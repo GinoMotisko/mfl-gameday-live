@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   EXPECTED_CERT_SHA256,
+  buildGa4BigQuerySummaryRequest,
   buildHaltTrackUpdate,
   buildSetRolloutTrackUpdate,
   buildTrackReleaseUpdate,
@@ -398,6 +399,34 @@ async function runTests() {
   assert.equal(crashPartial.fatalIssueGroups, null);
   assert.deepEqual(crashPartial.nonFatalIssueGroups, []);
   assert.equal(crashPartial.errors.fatalIssues.status, 403);
+
+  // 6d. buildGa4BigQuerySummaryRequest enforces requested telemetry window on _TABLE_SUFFIX + event_timestamp
+  const bqReq = buildGa4BigQuerySummaryRequest({
+    projectId: 'motisko-gameday-play-api',
+    datasetId: 'analytics_569551036',
+    startIso: '2026-12-01T12:00:00Z',
+    endIso: '2026-12-13T18:30:00Z'
+  });
+  assert.match(bqReq.query, /WHERE _TABLE_SUFFIX BETWEEN @startSuffix AND @endSuffix/);
+  assert.match(bqReq.query, /AND event_timestamp BETWEEN @startMicros AND @endMicros/);
+  assert.deepEqual(
+    bqReq.queryParameters.map((p) => [p.name, p.parameterValue.value]),
+    [
+      ['startSuffix', '20261201'],
+      ['endSuffix', '20261213'],
+      ['startMicros', String(Date.parse('2026-12-01T12:00:00Z') * 1000)],
+      ['endMicros', String(Date.parse('2026-12-13T18:30:00Z') * 1000)]
+    ]
+  );
+  assert.throws(
+    () =>
+      buildGa4BigQuerySummaryRequest({
+        datasetId: 'analytics_569551036; DROP TABLE x',
+        startIso: '2026-12-01T00:00:00Z',
+        endIso: '2026-12-02T00:00:00Z'
+      }),
+    /Invalid GA4 BigQuery dataset identifier/
+  );
 
   // 7. Keyless CI & Local AAB structure + embedded R8 proguard.map check (plus RSA-2048 cert when signed locally)
   const localAab = path.join(REPO_ROOT, 'app', 'build', 'outputs', 'bundle', 'playStoreRelease', 'app-playStore-release.aab');
