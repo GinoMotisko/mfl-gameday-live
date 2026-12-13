@@ -13,7 +13,9 @@ import {
   enforceReviewQueueSafetyGate,
   evaluateSmokeGate,
   parseArgs,
+  summarizeCrashlyticsEditionReports,
   summarizeGithubReleaseDownloads,
+  summarizeGooglePlayTelemetry,
   validateRolloutFraction,
   validateUpdatePriority,
   verifyAabBundleIntegrity,
@@ -340,6 +342,62 @@ async function runTests() {
   assert.equal(ghSummary.totalAutomatedSha256Fetches, 32);
   assert.equal(ghSummary.latestRelease.apkDownloads, 4);
   assert.equal(ghSummary.latestRelease.sha256ChecksumFetches, 19);
+
+  // 6c. summarizeGooglePlayTelemetry & summarizeCrashlyticsEditionReports preserve API failures instead of reporting false zero counts
+  const healthyPlayTelemetry = summarizeGooglePlayTelemetry({
+    storeHtmlOk: true,
+    storeHtmlStatus: 200,
+    downloadBuckets: ['1+'],
+    reviewsResp: {},
+    errorIssuesResp: {},
+    anomaliesResp: {}
+  });
+  assert.equal(healthyPlayTelemetry.available, true);
+  assert.equal(healthyPlayTelemetry.publicDownloadBucket, '1+');
+  assert.equal(healthyPlayTelemetry.publicReviewsCount, 0);
+  assert.equal(healthyPlayTelemetry.vitalsErrorIssuesCount, 0);
+  assert.equal(healthyPlayTelemetry.vitalsAnomaliesCount, 0);
+  assert.equal(healthyPlayTelemetry.errors, undefined);
+
+  const degradedPlayTelemetry = summarizeGooglePlayTelemetry({
+    storeHtmlOk: true,
+    storeHtmlStatus: 200,
+    downloadBuckets: ['10+'],
+    reviewsResp: { error: 'Play API GET .../reviews -> HTTP 429', status: 429 },
+    errorIssuesResp: { error: 'Play API GET .../errorIssues:search -> HTTP 403', status: 403 },
+    anomaliesResp: { anomalies: [] }
+  });
+  assert.equal(degradedPlayTelemetry.available, false);
+  assert.equal(degradedPlayTelemetry.publicReviewsCount, null);
+  assert.equal(degradedPlayTelemetry.vitalsErrorIssuesCount, null);
+  assert.equal(degradedPlayTelemetry.vitalsAnomaliesCount, 0);
+  assert.equal(degradedPlayTelemetry.errors.publicReviews.status, 429);
+  assert.equal(degradedPlayTelemetry.errors.vitalsErrorIssues.status, 403);
+
+  const crash404 = summarizeCrashlyticsEditionReports({ summary: { status: 404, data: null } });
+  assert.equal(crash404.available, true);
+  assert.equal(crash404.initialized, false);
+
+  const crash500 = summarizeCrashlyticsEditionReports({
+    summary: { status: 500, data: { error: { message: 'Internal Crashlytics error' } } }
+  });
+  assert.equal(crash500.available, false);
+  assert.equal(crash500.initialized, null);
+  assert.equal(crash500.status, 500);
+
+  const crashPartial = summarizeCrashlyticsEditionReports({
+    summary: { status: 200, data: { groups: [{ metrics: [{ totalUsersCount: 12, totalSessionsCount: 50 }] }] } },
+    versions: { status: 200, data: {} },
+    devices: { status: 200, data: {} },
+    oses: { status: 200, data: {} },
+    fatalIssues: { status: 403, data: { error: { message: 'Permission denied' } } },
+    nonFatalIssues: { status: 200, data: {} },
+    anrIssues: { status: 200, data: {} }
+  });
+  assert.equal(crashPartial.available, false);
+  assert.equal(crashPartial.fatalIssueGroups, null);
+  assert.deepEqual(crashPartial.nonFatalIssueGroups, []);
+  assert.equal(crashPartial.errors.fatalIssues.status, 403);
 
   // 7. Keyless CI & Local AAB structure + embedded R8 proguard.map check (plus RSA-2048 cert when signed locally)
   const localAab = path.join(REPO_ROOT, 'app', 'build', 'outputs', 'bundle', 'playStoreRelease', 'app-playStore-release.aab');
