@@ -7,6 +7,7 @@ import com.mflgameday.live.model.FantasyPlayer
 import com.mflgameday.live.model.FranchiseInfo
 import com.mflgameday.live.model.LeagueConfig
 import com.mflgameday.live.model.NflTeam
+import com.mflgameday.live.model.ScoringBreakdownLine
 import com.mflgameday.live.ui.screens.BestBallTagKind
 import com.mflgameday.live.ui.screens.displayWinProbabilityPercents
 import com.mflgameday.live.ui.screens.formatBestBallContendersHeader
@@ -754,5 +755,244 @@ class BestBallWinProbabilityTest {
       nowMillis = 1_000L
     )
     assertEquals(1.0f, snapProtected.matchups.single().mySide("0014")!!.winProbability, 0.0f)
+  }
+
+  @Test
+  fun standardLeagueStarterMissingProjectionAtHalftime_projectsCurrentScoreWithoutBestBallPaceLeak() {
+    val standardConfig = beerfestConfig.copy(
+      leagueId = "77701",
+      leagueName = "Wyoming Valley Standard",
+      isBestBall = false,
+      precision = 2
+    )
+    val projectionsMissingEtienne = beerfestProjections - "15253"
+    val raw = RawMflMatchup(
+      franchises = listOf(
+        RawMflFranchiseLive(
+          franchiseId = "0014",
+          score = 4.0,
+          isHome = false,
+          playersCurrentlyPlaying = 1,
+          playersYetToPlay = 0,
+          gameSecondsRemaining = 1800,
+          players = listOf(
+            // Unprojected starter with 4.0 pts at halftime (rem = 1800) in a STANDARD league
+            RawMflPlayerScore("15253", 4.0, true, 1800)
+          )
+        ),
+        RawMflFranchiseLive(
+          franchiseId = "0003",
+          score = 10.0,
+          isHome = true,
+          playersCurrentlyPlaying = 0,
+          playersYetToPlay = 0,
+          gameSecondsRemaining = 0,
+          players = listOf(
+            RawMflPlayerScore("13592", 10.0, true, 0)
+          )
+        )
+      )
+    )
+
+    val snap = BestBallAndPaceCalculator.buildLeagueSnapshot(
+      config = standardConfig,
+      week = 14,
+      franchisesMap = emptyMap(),
+      rawMatchups = listOf(raw),
+      playersDb = beerfestPlayersDb,
+      projections = projectionsMissingEtienne,
+      breakdowns = emptyMap(),
+      previousSnapshot = null,
+      nowMillis = 1_000L
+    )
+    val mySide = snap.matchups.single().mySide("0014")!!
+    val etienne = mySide.starters.single()
+    assertEquals("Standard unprojected halftime starter must stay at 4.0 (never 6.6)", 4.0, etienne.livePaceProjection, 0.0001)
+    assertEquals("Standard team projectedScore must stay 4.0", 4.0, mySide.projectedScore, 0.0001)
+  }
+
+  @Test
+  fun bestBallLiveZeroPointDefenseMissingProjection_staysActiveAndNeverDisplaysFalseZeroOrHundred() {
+    // Trailing 139 to 141 with 8 Final starters (139) + sole live Defense (0515) at 0.0 pts at halftime (rem = 1800)
+    // when MFL's projection feed omitted Defense projections (preProj = 0.0).
+    val projectionsMissingDefs = beerfestProjections - "0515" - "0501"
+    val awayWithLiveUnprojectedZeroDef = RawMflFranchiseLive(
+      franchiseId = "0014",
+      score = 139.0,
+      isHome = false,
+      playersCurrentlyPlaying = 1,
+      playersYetToPlay = 0,
+      gameSecondsRemaining = 1800,
+      players = listOf(
+        RawMflPlayerScore("15889", 5.0, true, 0),
+        RawMflPlayerScore("17030", 23.0, true, 0),
+        RawMflPlayerScore("15253", 14.0, true, 0),
+        RawMflPlayerScore("16593", 11.0, true, 0),
+        RawMflPlayerScore("17031", 17.0, true, 0),
+        RawMflPlayerScore("17070", 17.0, true, 0),
+        RawMflPlayerScore("15751", 26.0, true, 0),
+        RawMflPlayerScore("17599", 26.0, true, 0),
+        RawMflPlayerScore("0515", 0.0, true, 1800) // Live Defense at 0.0 pts (21-27 PA) with missing projection
+      )
+    )
+    val finishedHome141 = RawMflFranchiseLive(
+      franchiseId = "0003",
+      score = 141.0,
+      isHome = true,
+      playersCurrentlyPlaying = 0,
+      playersYetToPlay = 0,
+      gameSecondsRemaining = 0,
+      players = listOf(
+        RawMflPlayerScore("13592", 27.0, true, 0),
+        RawMflPlayerScore("16582", 20.0, true, 0),
+        RawMflPlayerScore("13130", 12.0, true, 0),
+        RawMflPlayerScore("12626", 8.0, true, 0),
+        RawMflPlayerScore("16615", 13.0, true, 0),
+        RawMflPlayerScore("15284", 9.0, true, 0),
+        RawMflPlayerScore("11244", 24.0, true, 0),
+        RawMflPlayerScore("13299", 11.0, true, 0),
+        RawMflPlayerScore("0506", 17.0, true, 0)
+      )
+    )
+
+    val snap = BestBallAndPaceCalculator.buildLeagueSnapshot(
+      config = beerfestConfig,
+      week = 14,
+      franchisesMap = emptyMap(),
+      rawMatchups = listOf(RawMflMatchup(listOf(awayWithLiveUnprojectedZeroDef, finishedHome141))),
+      playersDb = beerfestPlayersDb,
+      projections = projectionsMissingDefs,
+      breakdowns = emptyMap(),
+      previousSnapshot = null,
+      nowMillis = 1_000L
+    )
+    val away = snap.matchups.single().mySide("0014")!!
+    assertEquals(1800, away.gameSecondsRemaining)
+    assertTrue(
+      "Live 0-pt Defense missing projection must keep matchup active (winProb in 15%..65%, never 0%): got ${away.winProbability}",
+      away.winProbability in 0.15f..0.65f
+    )
+  }
+
+  @Test
+  fun bestBallLiveNetZeroBreakdownPlayerMissingProjection_staysActiveWhileMidGameIrBenchScratchStaysInactive() {
+    val playersWithIr = beerfestPlayersDb + (
+      "99901" to FantasyPlayer("99901", "Injured Scratch", "WR", NflTeam("JAC"))
+    )
+    val projectionsMissingMeyers = beerfestProjections - "14127"
+
+    // Case A: Meyers (14127) is missing projection, currently 0.0 pts in Q2 (rem=1800), but has recorded on-field stats
+    // netting to 0.0 (20 rec yds +2.0, 1 fumble lost -2.0 = 0.0) -> must stay active!
+    val netZeroBreakdowns = mapOf(
+      "14127" to listOf(
+        ScoringBreakdownLine("Receiving Yards", "20", 2.0),
+        ScoringBreakdownLine("Fumbles Lost", "1", -2.0)
+      )
+    )
+    val awayWithNetZeroActiveChaser = RawMflFranchiseLive(
+      franchiseId = "0014",
+      score = 144.0,
+      isHome = false,
+      playersCurrentlyPlaying = 0,
+      playersYetToPlay = 0,
+      gameSecondsRemaining = 0,
+      players = listOf(
+        RawMflPlayerScore("15889", 4.0, true, 0),
+        RawMflPlayerScore("17030", 23.0, true, 0),
+        RawMflPlayerScore("0515", 20.0, true, 0),
+        RawMflPlayerScore("15253", 14.0, true, 0),
+        RawMflPlayerScore("16593", 11.0, true, 0),
+        RawMflPlayerScore("17031", 17.0, true, 0),
+        RawMflPlayerScore("17070", 17.0, true, 0),
+        RawMflPlayerScore("15751", 26.0, true, 0),
+        RawMflPlayerScore("17599", 12.0, true, 0),
+        RawMflPlayerScore("14127", 0.0, false, 1800) // Bench WR with net-0.0 breakdowns in live game
+      )
+    )
+    val finishedHome145 = RawMflFranchiseLive(
+      franchiseId = "0003",
+      score = 145.0,
+      isHome = true,
+      playersCurrentlyPlaying = 0,
+      playersYetToPlay = 0,
+      gameSecondsRemaining = 0,
+      players = listOf(
+        RawMflPlayerScore("13592", 30.0, true, 0),
+        RawMflPlayerScore("16582", 21.0, true, 0),
+        RawMflPlayerScore("13130", 12.0, true, 0),
+        RawMflPlayerScore("12626", 8.0, true, 0),
+        RawMflPlayerScore("16615", 13.0, true, 0),
+        RawMflPlayerScore("15284", 9.0, true, 0),
+        RawMflPlayerScore("11244", 24.0, true, 0),
+        RawMflPlayerScore("13299", 11.0, true, 0),
+        RawMflPlayerScore("0506", 17.0, true, 0)
+      )
+    )
+
+    val snapActive = BestBallAndPaceCalculator.buildLeagueSnapshot(
+      config = beerfestConfig,
+      week = 14,
+      franchisesMap = emptyMap(),
+      rawMatchups = listOf(RawMflMatchup(listOf(awayWithNetZeroActiveChaser, finishedHome145))),
+      playersDb = playersWithIr,
+      projections = projectionsMissingMeyers,
+      breakdowns = netZeroBreakdowns,
+      previousSnapshot = null,
+      nowMillis = 1_000L
+    )
+    val activeSide = snapActive.matchups.single().mySide("0014")!!
+    assertEquals(1800, activeSide.gameSecondsRemaining)
+    assertTrue("Live net-0 breakdown chaser must keep winProbability >= 1%", activeSide.winProbability >= 0.01f)
+
+    // Case B: Replace Meyers with 99901 (IR bench scratch: 0.0 score, 0.0 projection, empty breakdowns, rem=1800 during team's live game)
+    val awayWithMidGameIrScratch = awayWithNetZeroActiveChaser.copy(
+      players = awayWithNetZeroActiveChaser.players.dropLast(1) + RawMflPlayerScore("99901", 0.0, false, 1800)
+    )
+    val snapIr = BestBallAndPaceCalculator.buildLeagueSnapshot(
+      config = beerfestConfig,
+      week = 14,
+      franchisesMap = emptyMap(),
+      rawMatchups = listOf(RawMflMatchup(listOf(awayWithMidGameIrScratch, finishedHome145))),
+      playersDb = playersWithIr,
+      projections = projectionsMissingMeyers,
+      breakdowns = emptyMap(),
+      previousSnapshot = null,
+      nowMillis = 1_000L
+    )
+    val irSide = snapIr.matchups.single().mySide("0014")!!
+    assertEquals(0, irSide.gameSecondsRemaining)
+    assertEquals("Mid-game IR bench scratch with 0 proj & 0 stats must not revive eliminated team", 0.0f, irSide.winProbability, 0.0f)
+
+    // Case C: Even if an inactive/IR 0-proj player was synthesized into isStarter=true as the roster's sole TE
+    // (0.0 score, 0.0 projection, empty breakdowns, rem=1800), lack of participation evidence keeps him inactive!
+    val projectionsWithZeroTe = projectionsMissingMeyers + ("15889" to 0.0)
+    val awayWithSynthesizedIrStarter = awayWithNetZeroActiveChaser.copy(
+      score = 140.0,
+      players = listOf(
+        RawMflPlayerScore("15889", 0.0, true, 1800), // Sole TE on IR (synthesized isStarter=true, 0 proj, 0 stats)
+        RawMflPlayerScore("17030", 23.0, true, 0),
+        RawMflPlayerScore("0515", 20.0, true, 0),
+        RawMflPlayerScore("15253", 14.0, true, 0),
+        RawMflPlayerScore("16593", 11.0, true, 0),
+        RawMflPlayerScore("17031", 17.0, true, 0),
+        RawMflPlayerScore("17070", 17.0, true, 0),
+        RawMflPlayerScore("15751", 26.0, true, 0),
+        RawMflPlayerScore("17599", 12.0, true, 0)
+      )
+    )
+    val snapIrStarter = BestBallAndPaceCalculator.buildLeagueSnapshot(
+      config = beerfestConfig,
+      week = 14,
+      franchisesMap = emptyMap(),
+      rawMatchups = listOf(RawMflMatchup(listOf(awayWithSynthesizedIrStarter, finishedHome145))),
+      playersDb = playersWithIr,
+      projections = projectionsWithZeroTe,
+      breakdowns = emptyMap(),
+      previousSnapshot = null,
+      nowMillis = 1_000L
+    )
+    val irStarterSide = snapIrStarter.matchups.single().mySide("0014")!!
+    assertEquals(0, irStarterSide.gameSecondsRemaining)
+    assertEquals("Synthesized IR starter with 0 proj & 0 stats must not prevent final 0% probability", 0.0f, irStarterSide.winProbability, 0.0f)
   }
 }
