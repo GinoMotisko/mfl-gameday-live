@@ -415,8 +415,7 @@ private fun MatchupSummaryCard(
       }
 
       if (showWinProb) {
-        val firstPct = (firstSide.winProbability * 100).roundToInt().coerceIn(0, 100)
-        val secondPct = 100 - firstPct
+        val (firstPct, secondPct) = displayWinProbabilityPercents(firstSide.winProbability)
         val barColor = if (matchup.involvesMyFranchise) ext.mineBadge else MaterialTheme.colorScheme.primary
         val trackCol = if (matchup.involvesMyFranchise) ext.opponentBadge.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surfaceVariant
         LinearProgressIndicator(
@@ -771,7 +770,14 @@ private fun MatchupHeroHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
       ) {
-        HeroTeamSide(side = leftSide, isMine = leftIsMine, fmt = fmt, alignEnd = false, modifier = Modifier.weight(1f))
+        HeroTeamSide(
+          side = leftSide,
+          isMine = leftIsMine,
+          isBestBall = config.isBestBall,
+          fmt = fmt,
+          alignEnd = false,
+          modifier = Modifier.weight(1f)
+        )
         Text(
           text = "VS",
           style = MaterialTheme.typography.labelLarge,
@@ -782,6 +788,7 @@ private fun MatchupHeroHeader(
         HeroTeamSide(
           side = rightSide,
           isMine = rightSide.franchiseId == config.franchiseId,
+          isBestBall = config.isBestBall,
           fmt = fmt,
           alignEnd = true,
           modifier = Modifier.weight(1f)
@@ -789,23 +796,34 @@ private fun MatchupHeroHeader(
       }
 
       if (showWinProb) {
-        val leftWin = (leftSide.winProbability * 100).roundToInt().coerceIn(0, 100)
-        val rightWin = 100 - leftWin
+        val (leftWin, rightWin) = displayWinProbabilityPercents(leftSide.winProbability)
         val leftBarColor = if (involvesMyFranchise) ext.mineBadge else MaterialTheme.colorScheme.primary
         val rightBarColor = if (involvesMyFranchise) ext.opponentBadge.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surfaceVariant
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
             Text(
               text = "${if (leftIsMine) "YOU · " else "${shortFranchiseTag(leftSide.franchiseName)} · "}$leftWin% Win · Est ${fmt.format(leftSide.projectedScore)}",
               style = MaterialTheme.typography.labelSmall,
               color = if (leftIsMine) ext.mineBadge else MaterialTheme.colorScheme.primary,
-              fontWeight = FontWeight.Bold
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f)
             )
+            Spacer(Modifier.width(6.dp))
             Text(
               text = "Est ${fmt.format(rightSide.projectedScore)} · $rightWin% Win · ${if (involvesMyFranchise) "OPP" else shortFranchiseTag(rightSide.franchiseName)}",
               style = MaterialTheme.typography.labelSmall,
               color = ext.subtleText,
-              fontWeight = FontWeight.SemiBold
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              textAlign = androidx.compose.ui.text.style.TextAlign.End,
+              modifier = Modifier.weight(1f)
             )
           }
           Box(
@@ -834,6 +852,7 @@ private fun MatchupHeroHeader(
 private fun HeroTeamSide(
   side: FranchiseMatchupSide,
   isMine: Boolean,
+  isBestBall: Boolean,
   fmt: String,
   alignEnd: Boolean,
   modifier: Modifier = Modifier
@@ -896,10 +915,16 @@ private fun HeroTeamSide(
         )
       }
     }
+    val chasersOnlyActive = isBestBall &&
+      side.totalBestBallChasers > 0 &&
+      (side.playersCurrentlyPlaying + side.playersYetToPlay == 0)
     Text(
-      text = "${side.playersCurrentlyPlaying} live · ${side.playersYetToPlay} yet · ${side.playersFinal} final",
+      text = formatMatchupSideProgressLine(side = side, isBestBall = isBestBall),
       style = MaterialTheme.typography.labelSmall,
-      color = ext.subtleText
+      fontWeight = if (chasersOnlyActive) FontWeight.SemiBold else FontWeight.Normal,
+      color = if (chasersOnlyActive) ext.touchdownGold.copy(alpha = 0.92f) else ext.subtleText,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis
     )
   }
 }
@@ -940,24 +965,37 @@ private fun TeamLineupColumn(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
       ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+          modifier = Modifier.weight(1f),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
           Text(
             text = if (config.isBestBall) "Optimal Counting (${visibleStarters.size})" else "Active Starters (${visibleStarters.size})",
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.ExtraBold,
-            color = if (config.isBestBall) ext.touchdownGold else MaterialTheme.colorScheme.primary
+            color = if (config.isBestBall) ext.touchdownGold else MaterialTheme.colorScheme.primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
           )
           if (config.isBestBall) {
             Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = ext.touchdownGold, modifier = Modifier.size(14.dp))
           }
         }
         if (settings.showGameMinutesProgress) {
-          val remMin = side.gameSecondsRemaining / 60
+          Spacer(Modifier.width(6.dp))
+          val chasersOnlyActive = config.isBestBall &&
+            side.totalBestBallChasers > 0 &&
+            (side.playersCurrentlyPlaying + side.playersYetToPlay == 0)
           Text(
-            text = "${remMin}m left",
+            text = formatLineupRemainingClockBadge(side = side, isBestBall = config.isBestBall),
             style = MaterialTheme.typography.labelSmall,
             fontFamily = FontFamily.Monospace,
-            color = ext.subtleText
+            fontWeight = if (chasersOnlyActive) FontWeight.Bold else FontWeight.Normal,
+            color = if (chasersOnlyActive) ext.touchdownGold else ext.subtleText,
+            maxLines = 1,
+            softWrap = false
           )
         }
       }
@@ -1014,16 +1052,18 @@ private fun TeamLineupColumn(
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
-          val chasers = side.bench.count { it.canCrackOptimal }
           Text(
             text = if (config.isBestBall) {
-              "Roster Contenders (${side.bench.size}" + (if (chasers > 0) " · $chasers Live Chasers" else "") + ")"
+              formatBestBallContendersHeader(side = side, isDetailsLedger = false)
             } else {
               "Bench (${side.bench.size})"
             },
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Bold,
-            color = ext.subtleText
+            color = if (config.isBestBall && side.primeChasersCount > 0) ext.turfAccent else ext.subtleText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
           )
           Icon(
             imageVector = if (expandBench) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
@@ -1120,7 +1160,8 @@ private fun PlayerScoreRow(
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
           )
           if (hasBall) {
             Icon(
@@ -1137,20 +1178,11 @@ private fun PlayerScoreRow(
               modifier = Modifier.size(13.dp)
             )
           }
-          if (isBestBall && playerScore.isOptimalBubble) {
-            Text(
-              text = "BUBBLE",
-              fontSize = 9.sp,
-              fontWeight = FontWeight.Bold,
-              color = ext.opponentBadge
-            )
-          } else if (isBestBall && playerScore.canCrackOptimal) {
-            Text(
-              text = "CHASING",
-              fontSize = 9.sp,
-              fontWeight = FontWeight.Bold,
-              color = ext.turfAccent
-            )
+          if (isBestBall) {
+            val bbTag = formatBestBallPlayerTag(playerScore, fmt)
+            if (bbTag != null) {
+              BestBallTargetChip(label = bbTag.first, kind = bbTag.second)
+            }
           }
         }
 
@@ -1581,13 +1613,16 @@ private fun TeamScoringDetailsColumn(
         ) {
           Text(
             text = if (config.isBestBall) {
-              "Non-Counting Roster Ledger (${side.bench.size})"
+              formatBestBallContendersHeader(side = side, isDetailsLedger = true)
             } else {
               "Bench Box-Score Ledger (${side.bench.size})"
             },
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Bold,
-            color = ext.subtleText
+            color = if (config.isBestBall && side.primeChasersCount > 0) ext.turfAccent else ext.subtleText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
           )
           Icon(
             imageVector = if (expandBench) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
@@ -1683,12 +1718,14 @@ private fun PlayerScoringDetailsCard(
             fontWeight = FontWeight.ExtraBold,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
           )
-          if (isBestBall && playerScore.isOptimalBubble) {
-            Text("BUBBLE", fontSize = 8.5.sp, fontWeight = FontWeight.Bold, color = ext.opponentBadge)
-          } else if (isBestBall && playerScore.canCrackOptimal) {
-            Text("CHASING", fontSize = 8.5.sp, fontWeight = FontWeight.Bold, color = ext.turfAccent)
+          if (isBestBall) {
+            val bbTag = formatBestBallPlayerTag(playerScore, fmt)
+            if (bbTag != null) {
+              BestBallTargetChip(label = bbTag.first, kind = bbTag.second, compact = true)
+            }
           }
         }
 
@@ -1936,4 +1973,130 @@ private fun statFamilyAccent(family: StatLineFamily, isDark: Boolean): Color = w
   StatLineFamily.KICKING -> if (isDark) Color(0xFFA78BFA) else Color(0xFF7C3AED)
   StatLineFamily.DEFENSE_IDP -> if (isDark) Color(0xFF2DD4BF) else Color(0xFF0D9488)
   StatLineFamily.OTHER -> if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+}
+
+internal enum class BestBallTagKind {
+  BUBBLE,
+  PRIME_CHASER,
+  LONGSHOT_CHASER
+}
+
+internal fun displayWinProbabilityPercents(leftWinProbability: Float): Pair<Int, Int> {
+  val clamped = leftWinProbability.coerceIn(0f, 1f)
+  var leftPct = (clamped * 100f).roundToInt().coerceIn(0, 100)
+  if (clamped > 0f && leftPct == 0) leftPct = 1
+  if (clamped < 1f && leftPct == 100) leftPct = 99
+  return leftPct to (100 - leftPct)
+}
+
+internal fun formatMatchupSideProgressLine(side: FranchiseMatchupSide, isBestBall: Boolean): String {
+  if (!isBestBall) {
+    return "${side.playersCurrentlyPlaying} live · ${side.playersYetToPlay} yet · ${side.playersFinal} final"
+  }
+  val totalChasers = side.totalBestBallChasers
+  val starterActive = side.playersCurrentlyPlaying + side.playersYetToPlay
+  return when {
+    starterActive == 0 && totalChasers == 0 && side.gameSecondsRemaining <= 0 -> {
+      val count = side.starters.size.takeIf { it > 0 } ?: side.playersFinal
+      "All Final · $count Optimal"
+    }
+    starterActive == 0 && totalChasers > 0 ->
+      "${side.benchChasersPlaying} live · ${side.benchChasersYetToPlay} yet chasing · ${side.playersFinal} set"
+    starterActive > 0 && totalChasers > 0 ->
+      "${side.playersCurrentlyPlaying + side.benchChasersPlaying} live · ${side.playersYetToPlay + side.benchChasersYetToPlay} yet · ${side.playersFinal} set"
+    else ->
+      "${side.playersCurrentlyPlaying} live · ${side.playersYetToPlay} yet · ${side.playersFinal} set"
+  }
+}
+
+internal fun formatLineupRemainingClockBadge(side: FranchiseMatchupSide, isBestBall: Boolean): String {
+  val remMin = (side.gameSecondsRemaining.coerceAtLeast(0)) / 60
+  val chasersOnlyActive = isBestBall &&
+    side.totalBestBallChasers > 0 &&
+    (side.playersCurrentlyPlaying + side.playersYetToPlay == 0)
+  return if (chasersOnlyActive) {
+    "${side.totalBestBallChasers} chasing · ${remMin}m left"
+  } else {
+    "${remMin}m left"
+  }
+}
+
+internal fun formatBestBallContendersHeader(
+  side: FranchiseMatchupSide,
+  isDetailsLedger: Boolean = false
+): String {
+  val prefix = if (isDetailsLedger) "Non-Counting Roster Ledger" else "Roster Contenders"
+  val prime = side.primeChasersCount
+  val longshots = side.longshotChasersCount
+  val suffix = when {
+    prime > 0 && longshots > 0 ->
+      " · $prime Prime Chaser${if (prime > 1) "s" else ""}, $longshots Longshot${if (longshots > 1) "s" else ""}"
+    prime > 0 ->
+      " · $prime Prime Chaser${if (prime > 1) "s" else ""}"
+    longshots > 0 ->
+      " · $longshots Longshot${if (longshots > 1) "s" else ""}"
+    else -> ""
+  }
+  return "$prefix (${side.bench.size}$suffix)"
+}
+
+internal fun formatBestBallPlayerTag(
+  playerScore: PlayerLiveScore,
+  fmt: String
+): Pair<String, BestBallTagKind>? {
+  return when {
+    playerScore.isOptimalBubble -> {
+      val slot = playerScore.bubbleSlotLabel?.takeIf { it.isNotBlank() }
+      val label = if (slot != null) "BUBBLE · $slot" else "BUBBLE"
+      label to BestBallTagKind.BUBBLE
+    }
+    playerScore.canCrackOptimal -> {
+      val thresh = playerScore.optimalTargetThreshold
+      val label = if (thresh != null && thresh > 0.005) "CHASING > ${fmt.format(thresh)}" else "CHASING"
+      label to BestBallTagKind.PRIME_CHASER
+    }
+    !playerScore.isStarter && playerScore.optimalTargetThreshold != null -> {
+      val thresh = playerScore.optimalTargetThreshold
+      val label = if (thresh > 0.005) "NEEDS > ${fmt.format(thresh)}" else "CONTENDER"
+      label to BestBallTagKind.LONGSHOT_CHASER
+    }
+    else -> null
+  }
+}
+
+@Composable
+private fun BestBallTargetChip(
+  label: String,
+  kind: BestBallTagKind,
+  compact: Boolean = false
+) {
+  val ext = LocalGameDayColors.current
+  val fg = when (kind) {
+    BestBallTagKind.BUBBLE -> ext.opponentBadge
+    BestBallTagKind.PRIME_CHASER -> ext.turfAccent
+    BestBallTagKind.LONGSHOT_CHASER -> ext.subtleText
+  }
+  val bg = when (kind) {
+    BestBallTagKind.BUBBLE -> ext.opponentBadge.copy(alpha = if (ext.isDark) 0.18f else 0.12f)
+    BestBallTagKind.PRIME_CHASER -> ext.turfAccent.copy(alpha = if (ext.isDark) 0.18f else 0.12f)
+    BestBallTagKind.LONGSHOT_CHASER -> ext.cardBorder.copy(alpha = 0.45f)
+  }
+  val border = when (kind) {
+    BestBallTagKind.BUBBLE -> ext.opponentBadge.copy(alpha = 0.45f)
+    BestBallTagKind.PRIME_CHASER -> ext.turfAccent.copy(alpha = 0.45f)
+    BestBallTagKind.LONGSHOT_CHASER -> ext.subtleText.copy(alpha = 0.32f)
+  }
+  Text(
+    text = label,
+    fontSize = if (compact) 8.5.sp else 9.sp,
+    fontWeight = FontWeight.ExtraBold,
+    color = fg,
+    maxLines = 1,
+    softWrap = false,
+    modifier = Modifier
+      .clip(RoundedCornerShape(5.dp))
+      .background(bg)
+      .border(0.8.dp, border, RoundedCornerShape(5.dp))
+      .padding(horizontal = 5.dp, vertical = 1.dp)
+  )
 }

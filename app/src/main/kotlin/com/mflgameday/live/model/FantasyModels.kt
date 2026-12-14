@@ -459,7 +459,9 @@ data class PlayerLiveScore(
   val livePaceProjection: Double = score,
   val breakdowns: List<ScoringBreakdownLine> = emptyList(),
   val isOptimalBubble: Boolean = false,
+  val bubbleSlotLabel: String? = null,
   val canCrackOptimal: Boolean = false,
+  val optimalTargetThreshold: Double? = null,
   val scoreDeltaRecent: Double = 0.0
 ) {
   val isFinal: Boolean
@@ -508,11 +510,18 @@ data class FranchiseMatchupSide(
   val playersYetToPlay: Int,
   val playersFinal: Int,
   val gameSecondsRemaining: Int = 0,
+  val benchChasersPlaying: Int = 0,
+  val benchChasersYetToPlay: Int = 0,
+  val primeChasersCount: Int = 0,
+  val longshotChasersCount: Int = 0,
   val starters: List<PlayerLiveScore>,
   val bench: List<PlayerLiveScore>,
   val benchInsights: List<BenchInsight> = emptyList(),
   val recentScoreDelta: Double = 0.0
-)
+) {
+  val totalBestBallChasers: Int
+    get() = benchChasersPlaying + benchChasersYetToPlay
+}
 
 @Serializable
 data class FantasyMatchup(

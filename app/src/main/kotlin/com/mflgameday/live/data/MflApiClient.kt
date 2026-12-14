@@ -106,7 +106,10 @@ data class ConditionalScheduleResult(
 data class ScoringBreakdownFetchResult(
   val breakdowns: Map<String, List<ScoringBreakdownLine>>,
   val hasIncompleteBenchHydration: Boolean = false,
-  val reconciledMatchups: List<RawMflMatchup> = emptyList()
+  val reconciledMatchups: List<RawMflMatchup> = emptyList(),
+  val effectiveConfig: LeagueConfig? = null,
+  val ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+  val byeTeams: Set<String> = emptySet()
 )
 
 /**
@@ -635,7 +638,10 @@ class MflApiClient(
     return ScoringBreakdownFetchResult(
       breakdowns = reconciled.breakdowns,
       hasIncompleteBenchHydration = hydrationIncomplete,
-      reconciledMatchups = reconciled.matchups
+      reconciledMatchups = reconciled.matchups,
+      effectiveConfig = reconciled.effectiveConfig,
+      ajaxPlayers = reconciled.ajaxPlayers,
+      byeTeams = reconciled.byeTeams
     )
   }
 

@@ -80,6 +80,7 @@ MFL-GameDay-Android-app/
 │       │   ├── data/MflAndEspnPipelineIntegrationTest.kt # MockWebServer MFL + ESPN + HTML breakdown pipeline tests
 │       │   ├── data/ProfileSyncCodecTest.kt              # Secret-stripping, URL allowlist & clamping unit tests
 │       │   ├── diagnostics/DiagnosticsAndLogoTest.kt     # Secret redaction & 32-team NFL logo / headshot tests
+│       │   ├── engine/BestBallWinProbabilityTest.kt      # Position-legal Best Ball Monte Carlo, Beerfest Week 14 & chaser UI tests
 │       │   ├── engine/EventDifferAndSpeechTest.kt        # Pure unit tests for EventDiffer, Speech, Best Ball & Conflicts
 │       │   ├── engine/LiveFeedChaosAndIdempotencyTest.kt # Adversarial CDN flap, Wi-Fi failover, restart & score-dip chaos tests
 │       │   ├── service/ServiceLifecyclePolicyTest.kt     # Home-background vs Recents swipe-close & projection pace tests

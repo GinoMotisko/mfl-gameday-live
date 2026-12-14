@@ -75,7 +75,10 @@ data class MflLiveWeekStats(
 data class LiveMatchupReconciliation(
   val breakdowns: Map<String, List<ScoringBreakdownLine>>,
   val matchups: List<RawMflMatchup>,
-  val hasLaggingCachedStats: Boolean = false
+  val hasLaggingCachedStats: Boolean = false,
+  val effectiveConfig: LeagueConfig? = null,
+  val ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+  val byeTeams: Set<String> = emptySet()
 )
 
 /**
@@ -573,6 +576,15 @@ object MflLiveStatsBreakdownCalculator {
       config
     }
 
+    val byeTeams = if (rules != null) {
+      (
+        rules.nflGameOpponents.filterValues { it.equals("BYE", ignoreCase = true) }.keys +
+          rules.nflGameKickoffSecs.filterValues { it == 0L }.keys
+        ).mapTo(LinkedHashSet()) { it.uppercase() }
+    } else {
+      emptySet()
+    }
+
     val reconciledMatchups = rawMatchups.map { matchup ->
       RawMflMatchup(
         franchises = matchup.franchises.map { franchise ->
@@ -584,13 +596,6 @@ object MflLiveStatsBreakdownCalculator {
                 score = reconciledScoreByPlayer[p.playerId] ?: p.score,
                 gameSecondsRemaining = reconciledRemByPlayer[p.playerId] ?: p.gameSecondsRemaining
               )
-            }
-
-            val byeTeams = if (rules != null) {
-              rules.nflGameOpponents.filterValues { it.equals("BYE", ignoreCase = true) }.keys +
-                rules.nflGameKickoffSecs.filterValues { it == 0L }.keys
-            } else {
-              emptySet()
             }
 
             val finalPlayers = if (effectiveBestBallConfig.isBestBall) {
@@ -645,7 +650,10 @@ object MflLiveStatsBreakdownCalculator {
     return LiveMatchupReconciliation(
       breakdowns = finalBreakdowns,
       matchups = reconciledMatchups,
-      hasLaggingCachedStats = hasLaggingCachedStats
+      hasLaggingCachedStats = hasLaggingCachedStats,
+      effectiveConfig = effectiveBestBallConfig,
+      ajaxPlayers = rules?.players.orEmpty(),
+      byeTeams = byeTeams
     )
   }
 
