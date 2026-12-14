@@ -171,23 +171,45 @@ object BestBallAndPaceCalculator {
     val fName = fInfo?.name ?: if (raw.franchiseId == "AVG") "League Average" else "Team ${raw.franchiseId}"
 
     val hasLeagueProjections = projections.isNotEmpty()
+    val byeTeamsUpper = byeTeams.mapTo(HashSet()) { it.uppercase() }
     val mappedPlayers = raw.players.map { p ->
       // When MFL's league-specific `projectedScores` feed is available, respect 0.0 for Bye/Out/Inactive players
       // instead of inventing phantom position-average points; only fall back if projections couldn't be fetched at all.
+      val rawPos = ajaxPlayers[p.playerId]?.lineupPos?.ifBlank { null }
+        ?: ajaxPlayers[p.playerId]?.rulePos?.ifBlank { null }
+        ?: playersDb[p.playerId]?.position
       val preProj = if (hasLeagueProjections) {
         projections[p.playerId] ?: 0.0
       } else {
-        defaultPositionProjection(playersDb[p.playerId]?.position)
+        defaultPositionProjection(rawPos)
       }
       val remFraction = (p.gameSecondsRemaining.coerceIn(0, 3600) / 3600.0)
-      val effectivePaceProj = if (preProj > 0.05 || p.gameSecondsRemaining !in 1..3599 || p.score <= 0.05) {
-        preProj
+      val pBreakdowns = breakdowns[p.playerId].orEmpty()
+      val livePace = if (!config.isBestBall || preProj > 0.05) {
+        // Standard (!config.isBestBall) lineups strictly preserve pre-existing `score + preProj * remFraction` math.
+        p.score + (preProj * remFraction)
       } else {
-        // Unprojected backup who has already scored in an active live game: infer conservative remaining pace
-        val elapsedFrac = (1.0 - remFraction).coerceAtLeast(0.15)
-        ((p.score / elapsedFrac) * 0.65).coerceAtMost(22.0)
+        val teamCode = (ajaxPlayers[p.playerId]?.nflTeam?.ifBlank { null }
+          ?: playersDb[p.playerId]?.team?.code)?.uppercase()
+        val isByeOrFa = teamCode == "FA" || teamCode == "FA*" || (teamCode != null && teamCode in byeTeamsUpper)
+        val isDefUnit = playersDb[p.playerId]?.isDefensiveTeamUnit == true || isDefensiveUnitPosition(rawPos)
+        val isOtherUnit = !isDefUnit && isTeamOrCoachUnit(p.playerId, playersDb, ajaxPlayers)
+        when {
+          isByeOrFa || p.gameSecondsRemaining <= 0 -> p.score
+          isDefUnit && p.gameSecondsRemaining in 1..3599 ->
+            if (p.score >= 5.5) p.score else p.score + (3.2 * remFraction)
+          isDefUnit -> p.score + (5.5 * remFraction)
+          isOtherUnit -> p.score + ((defaultPositionProjection(rawPos) * 0.75) * remFraction)
+          p.gameSecondsRemaining in 1..3599 && p.score > 0.05 -> {
+            // Best Ball unprojected skill/IDP backup who has already scored in an active live game
+            val elapsedFrac = (1.0 - remFraction).coerceAtLeast(0.15)
+            p.score + (((p.score / elapsedFrac) * 0.65).coerceAtMost(22.0) * remFraction)
+          }
+          p.gameSecondsRemaining in 1..3599 && (pBreakdowns.isNotEmpty() || p.isStarter) ->
+            p.score + ((defaultPositionProjection(rawPos) * 0.45) * remFraction)
+          else -> p.score
+        }
       }
-      val livePace = p.score + (effectivePaceProj * remFraction)
       val prevPScore = prevPlayerScores["${raw.franchiseId}_${p.playerId}"]
       val pDelta = if (prevPScore != null && p.score > prevPScore) (p.score - prevPScore) else 0.0
       PlayerLiveScore(
@@ -197,14 +219,13 @@ object BestBallAndPaceCalculator {
         gameSecondsRemaining = p.gameSecondsRemaining,
         preGameProjection = preProj,
         livePaceProjection = livePace,
-        breakdowns = breakdowns[p.playerId].orEmpty(),
+        breakdowns = pBreakdowns,
         scoreDeltaRecent = pDelta
       )
     }
 
     var starters = mappedPlayers.filter { it.isStarter }.sortedWith(playerComparator(playersDb))
     var bench = mappedPlayers.filter { !it.isStarter }.sortedWith(playerComparator(playersDb))
-    val byeTeamsUpper = byeTeams.mapTo(HashSet()) { it.uppercase() }
     val hasAnyStartedOrScored = mappedPlayers.any { p ->
       val teamCode = (ajaxPlayers[p.playerId]?.nflTeam?.ifBlank { null }
         ?: playersDb[p.playerId]?.team?.code)?.uppercase()
@@ -254,6 +275,7 @@ object BestBallAndPaceCalculator {
         playersDb = playersDb,
         hasLeagueProjections = hasLeagueProjections,
         ajaxPlayers = ajaxPlayers,
+        byeTeamsUpper = byeTeamsUpper,
         suppressBubbleTags = !hasAnyStartedOrScored
       )
       starters = analyzed.first
@@ -309,7 +331,7 @@ object BestBallAndPaceCalculator {
 
     val effectiveGameSecondsRemaining = if (config.isBestBall && (starters.isNotEmpty() || bench.isNotEmpty())) {
       val activeStarterRem = starters
-        .filter { isActiveContenderForBestBall(it, playersDb, hasLeagueProjections, ajaxPlayers) }
+        .filter { isActiveContenderForBestBall(it, playersDb, hasLeagueProjections, ajaxPlayers, byeTeamsUpper) }
         .sumOf { it.gameSecondsRemaining }
       val activeBenchRem = eligibleBenchChasers.sumOf { it.gameSecondsRemaining }
       activeStarterRem + activeBenchRem
@@ -433,17 +455,52 @@ object BestBallAndPaceCalculator {
     }
   }
 
+  private fun isDefensiveUnitPosition(posRaw: String?): Boolean {
+    val pos = posRaw?.trim().orEmpty()
+    return pos.equals("Def", ignoreCase = true) ||
+      pos.equals("DST", ignoreCase = true) ||
+      pos.equals("D/ST", ignoreCase = true) ||
+      pos.equals("ST", ignoreCase = true) ||
+      pos.equals("TMDL", ignoreCase = true) ||
+      pos.equals("TMLB", ignoreCase = true) ||
+      pos.equals("TMDB", ignoreCase = true)
+  }
+
+  private fun isTeamOrCoachUnit(
+    playerId: String,
+    playersDb: Map<String, FantasyPlayer>,
+    ajaxPlayers: Map<String, MflAjaxPlayerMeta>
+  ): Boolean {
+    val fp = playersDb[playerId]
+    if (fp != null && (fp.isTeamUnit || fp.isHeadCoach)) return true
+    val ajaxPos = (ajaxPlayers[playerId]?.lineupPos?.ifBlank { null }
+      ?: ajaxPlayers[playerId]?.rulePos).orEmpty().trim()
+    return isDefensiveUnitPosition(ajaxPos) ||
+      ajaxPos.equals("Off", ignoreCase = true) ||
+      ajaxPos.equals("Coach", ignoreCase = true) ||
+      ajaxPos.startsWith("TM", ignoreCase = true)
+  }
+
   private fun isActiveContenderForBestBall(
     p: PlayerLiveScore,
     playersDb: Map<String, FantasyPlayer>,
     hasLeagueProjections: Boolean,
-    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap()
+    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+    byeTeamsUpper: Set<String> = emptySet()
   ): Boolean {
     if (p.gameSecondsRemaining <= 0) return false
     val teamCode = (ajaxPlayers[p.playerId]?.nflTeam?.ifBlank { null }
       ?: playersDb[p.playerId]?.team?.code)?.uppercase()
     if (teamCode == "FA" || teamCode == "FA*") return false
-    if (hasLeagueProjections && p.preGameProjection <= 0.05 && abs(p.score) <= 0.001) return false
+    if (teamCode != null && teamCode in byeTeamsUpper) return false
+    if (hasLeagueProjections && p.preGameProjection <= 0.05 && abs(p.score) <= 0.001) {
+      // Never treat live/upcoming team units (Def/ST/TM*/Off/Coach — which cannot be on IR),
+      // players with recorded live on-field breakdowns netting to 0.0, or active in-game counting starters as inactive scratches.
+      val isUnit = isTeamOrCoachUnit(p.playerId, playersDb, ajaxPlayers)
+      val hasLiveStats = p.breakdowns.isNotEmpty()
+      val isLiveInGameStarter = p.isStarter && p.gameSecondsRemaining in 1..3599
+      if (!isUnit && !hasLiveStats && !isLiveInGameStarter) return false
+    }
     return true
   }
 
@@ -492,6 +549,7 @@ object BestBallAndPaceCalculator {
     playersDb: Map<String, FantasyPlayer>,
     hasLeagueProjections: Boolean,
     ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+    byeTeamsUpper: Set<String> = emptySet(),
     suppressBubbleTags: Boolean = false
   ): Pair<List<PlayerLiveScore>, List<PlayerLiveScore>> {
     val allPlayers = starters + bench
@@ -500,7 +558,7 @@ object BestBallAndPaceCalculator {
     val anyDisplacedIds = LinkedHashSet<String>()
 
     val updatedBench = bench.map { b ->
-      if (!isActiveContenderForBestBall(b, playersDb, hasLeagueProjections, ajaxPlayers)) {
+      if (!isActiveContenderForBestBall(b, playersDb, hasLeagueProjections, ajaxPlayers, byeTeamsUpper)) {
         b.copy(canCrackOptimal = false, optimalTargetThreshold = null)
       } else {
         val candidatePool = allPlayers.map { p ->
@@ -769,18 +827,17 @@ object BestBallAndPaceCalculator {
         ?: playersDb[p.playerId]?.team?.code)?.uppercase()
       isFaZero[i] = teamCode == "FA" || teamCode == "FA*" || (teamCode != null && teamCode in byeTeamsUpper && p.gameSecondsRemaining <= 0)
       baseScores[i] = p.score
-      val active = isActiveContenderForBestBall(p, playersDb, hasLeagueProjections, ajaxPlayers) && (!hasLimits || pIdx >= 0)
+      val active = isActiveContenderForBestBall(p, playersDb, hasLeagueProjections, ajaxPlayers, byeTeamsUpper) && (!hasLimits || pIdx >= 0)
       isSimActive[i] = active
       val remFrac = (p.gameSecondsRemaining.coerceIn(0, 3600) / 3600.0)
       val cPos = if (hasLimits && pIdx >= 0) posKeys[pIdx] else playersDb[p.playerId]?.position.orEmpty()
-      val isDefenseUnit = playersDb[p.playerId]?.isDefensiveTeamUnit == true ||
-        cPos.equals("Def", ignoreCase = true) ||
-        cPos.equals("DST", ignoreCase = true)
-      val remainingExpectation = if (isDefenseUnit && p.gameSecondsRemaining in 1..3599 && p.preGameProjection > 0.05) {
+      val isDefenseUnit = playersDb[p.playerId]?.isDefensiveTeamUnit == true || isDefensiveUnitPosition(cPos)
+      val remainingExpectation = if (isDefenseUnit && p.gameSecondsRemaining in 1..3599) {
         // In-progress MFL defenses already include upfront Points-Allowed tier points in p.score:
         // early shutout bonuses drift down, while already-surrendered PA tiers cannot be un-scored (only sacks/turnovers remain).
-        if (p.score >= p.preGameProjection) {
-          (p.preGameProjection - p.score) * remFrac * 0.5
+        val targetDefProj = if (p.preGameProjection > 0.05) p.preGameProjection else 5.5
+        if (p.score >= targetDefProj) {
+          (targetDefProj - p.score) * remFrac * 0.5
         } else {
           3.2 * remFrac
         }

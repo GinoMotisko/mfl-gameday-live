@@ -1,4 +1,4 @@
-# Google Play Console Submission Pack — GameDay Live (`v1.3.9` / `versionCode = 19`)
+# Google Play Console Submission Pack — GameDay Live (`v1.3.10` / `versionCode = 20`)
 
 Prepared for **Motisko Ventures LLC** (Google Play Developer Account ID `7669036577809025288`, D-U-N-S `14-685-6313`).
 Every field below is audited against Google Play's 2026 Impersonation/IP, Metadata, Data Safety, and Android 14–16 (`targetSdk = 36`) Foreground Service policies.
@@ -9,11 +9,11 @@ Every field below is audited against Google Play's 2026 Impersonation/IP, Metada
 
 All uploadable artifacts are staged in both `dist/play-store-kit/` and `OneDrive/Motisko Ventures LLC/Google-Play-Console-Kit/2-App-Bundle-And-Store-Graphics/`:
 
-1. **Signed Android App Bundle (`.aab`)**: `GameDay-Live-PlayStore-v1.3.9.aab`
+1. **Signed Android App Bundle (`.aab`)**: `GameDay-Live-PlayStore-v1.3.10.aab`
    - `applicationId`: `com.motiskoventures.gameday`
-   - `versionName`: `1.3.9` (`versionCode = 19`)
+   - `versionName`: `1.3.10` (`versionCode = 20`)
    - Signing Key SHA-256: `4ffddda61399a4b04cf9a530ad68727f702d6dbbf6754107500265a7e2e350eb`
-2. **R8 Deobfuscation Mapping File**: `mapping-playStoreRelease-v1.3.9.txt`
+2. **R8 Deobfuscation Mapping File**: `mapping-playStoreRelease-v1.3.10.txt`
    - Upload alongside the `.aab` under *App bundle explorer -> Downloads / Reobfuscation file* so Android Vitals stack traces show exact Kotlin line numbers.
 3. **Hi-Res App Icon (`512 × 512` PNG)**: `icon-512x512.png`
 4. **Feature Graphic (`1024 × 500`, 24-bit RGB PNG, no alpha)**: `feature-graphic-1024x500.png`
@@ -124,11 +124,11 @@ All uploadable artifacts are staged in both `dist/play-store-kit/` and `OneDrive
 
 Because **Motisko Ventures LLC** is a verified **Organization** account (`7669036577809025288`), releases ship directly through Google's `androidpublisher v3` API with **zero 14-day / 12-tester hold**:
 
-1. **Automated Production Rollout (Current Live Build: `v1.3.9` / `versionCode = 19`)**:
-   - Validate and publish the signed bundle + embedded R8 `proguard.map` from Section 1 (`GameDay-Live-PlayStore-v1.3.9.aab` + `mapping-playStoreRelease-v1.3.9.txt`, or the current release's matching Section 1 artifacts):
+1. **Automated Production Rollout (Current Live Build: `v1.3.10` / `versionCode = 20`)**:
+   - Validate and publish the signed bundle + embedded R8 `proguard.map` from Section 1 (`GameDay-Live-PlayStore-v1.3.10.aab` + `mapping-playStoreRelease-v1.3.10.txt`, or the current release's matching Section 1 artifacts):
      `node scripts/play-publish.mjs upload-release --track=production --aab=app/build/outputs/bundle/playStoreRelease/app-playStore-release.aab --update-priority=3 --notes="..."`
    - Verify active track status and live endpoints:
-     `node scripts/play-publish.mjs smoke --version=v1.3.9 --version-code=19`
+     `node scripts/play-publish.mjs smoke --version=v1.3.10 --version-code=20`
    - Audit unified Play Vitals, Firebase Crashlytics, GA4 device/OS/session telemetry, and GitHub APK downloads:
      `node scripts/play-publish.mjs telemetry`
 2. **Optional Internal Track Staging (`Testing -> Internal testing`)**:
