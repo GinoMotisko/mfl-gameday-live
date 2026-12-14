@@ -1663,8 +1663,21 @@ class GameDayCoordinator(
             }
           }
 
+          val hydratedCfg = breakdownResult?.getOrNull()?.effectiveConfig ?: prevSnap?.config
+          val effectiveLeagueCfg = if (hydratedCfg != null && leagueCfg.positionLimits.isEmpty() && hydratedCfg.positionLimits.isNotEmpty()) {
+            leagueCfg.copy(
+              isBestBall = leagueCfg.isBestBall || hydratedCfg.isBestBall,
+              starterCount = hydratedCfg.starterCount,
+              positionLimits = hydratedCfg.positionLimits
+            )
+          } else if (hydratedCfg?.isBestBall == true && !leagueCfg.isBestBall) {
+            leagueCfg.copy(isBestBall = true)
+          } else {
+            leagueCfg
+          }
+
           val snapshot = BestBallAndPaceCalculator.buildLeagueSnapshot(
-            config = leagueCfg,
+            config = effectiveLeagueCfg,
             week = week,
             franchisesMap = franchisesMap,
             rawMatchups = effectiveMatchups,
@@ -1672,7 +1685,8 @@ class GameDayCoordinator(
             projections = projections,
             breakdowns = mergedBreakdowns,
             previousSnapshot = prevSnap,
-            nowMillis = now
+            nowMillis = now,
+            ajaxPlayers = breakdownResult?.getOrNull()?.ajaxPlayers.orEmpty()
           )
           updatedSnapshots[leagueCfg.leagueId] = snapshot
 

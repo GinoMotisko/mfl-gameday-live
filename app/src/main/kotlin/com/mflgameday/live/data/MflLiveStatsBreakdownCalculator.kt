@@ -75,7 +75,9 @@ data class MflLiveWeekStats(
 data class LiveMatchupReconciliation(
   val breakdowns: Map<String, List<ScoringBreakdownLine>>,
   val matchups: List<RawMflMatchup>,
-  val hasLaggingCachedStats: Boolean = false
+  val hasLaggingCachedStats: Boolean = false,
+  val effectiveConfig: LeagueConfig? = null,
+  val ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap()
 )
 
 /**
@@ -645,7 +647,9 @@ object MflLiveStatsBreakdownCalculator {
     return LiveMatchupReconciliation(
       breakdowns = finalBreakdowns,
       matchups = reconciledMatchups,
-      hasLaggingCachedStats = hasLaggingCachedStats
+      hasLaggingCachedStats = hasLaggingCachedStats,
+      effectiveConfig = effectiveBestBallConfig,
+      ajaxPlayers = rules?.players.orEmpty()
     )
   }
 

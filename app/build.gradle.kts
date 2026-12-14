@@ -33,8 +33,8 @@ android {
   defaultConfig {
     minSdk = 31
     targetSdk = 36
-    versionCode = 18
-    versionName = "1.3.8"
+    versionCode = 19
+    versionName = "1.3.9"
   }
 
   flavorDimensions += "distribution"
