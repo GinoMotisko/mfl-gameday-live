@@ -205,7 +205,7 @@ object BestBallAndPaceCalculator {
             val elapsedFrac = (1.0 - remFraction).coerceAtLeast(0.15)
             p.score + (((p.score / elapsedFrac) * 0.65).coerceAtMost(22.0) * remFraction)
           }
-          p.gameSecondsRemaining in 1..3599 && (pBreakdowns.isNotEmpty() || p.isStarter) ->
+          p.gameSecondsRemaining in 1..3599 && pBreakdowns.isNotEmpty() ->
             p.score + ((defaultPositionProjection(rawPos) * 0.45) * remFraction)
           else -> p.score
         }
@@ -494,12 +494,12 @@ object BestBallAndPaceCalculator {
     if (teamCode == "FA" || teamCode == "FA*") return false
     if (teamCode != null && teamCode in byeTeamsUpper) return false
     if (hasLeagueProjections && p.preGameProjection <= 0.05 && abs(p.score) <= 0.001) {
-      // Never treat live/upcoming team units (Def/ST/TM*/Off/Coach — which cannot be on IR),
-      // players with recorded live on-field breakdowns netting to 0.0, or active in-game counting starters as inactive scratches.
+      // Never treat live/upcoming team units (Def/ST/TM*/Off/Coach — which cannot be on IR)
+      // or players with recorded live on-field breakdowns netting to 0.0 as inactive scratches;
+      // require real participation evidence (never rely on Best Ball's synthesized isStarter flag alone).
       val isUnit = isTeamOrCoachUnit(p.playerId, playersDb, ajaxPlayers)
       val hasLiveStats = p.breakdowns.isNotEmpty()
-      val isLiveInGameStarter = p.isStarter && p.gameSecondsRemaining in 1..3599
-      if (!isUnit && !hasLiveStats && !isLiveInGameStarter) return false
+      if (!isUnit && !hasLiveStats) return false
     }
     return true
   }

@@ -962,5 +962,37 @@ class BestBallWinProbabilityTest {
     val irSide = snapIr.matchups.single().mySide("0014")!!
     assertEquals(0, irSide.gameSecondsRemaining)
     assertEquals("Mid-game IR bench scratch with 0 proj & 0 stats must not revive eliminated team", 0.0f, irSide.winProbability, 0.0f)
+
+    // Case C: Even if an inactive/IR 0-proj player was synthesized into isStarter=true as the roster's sole TE
+    // (0.0 score, 0.0 projection, empty breakdowns, rem=1800), lack of participation evidence keeps him inactive!
+    val projectionsWithZeroTe = projectionsMissingMeyers + ("15889" to 0.0)
+    val awayWithSynthesizedIrStarter = awayWithNetZeroActiveChaser.copy(
+      score = 140.0,
+      players = listOf(
+        RawMflPlayerScore("15889", 0.0, true, 1800), // Sole TE on IR (synthesized isStarter=true, 0 proj, 0 stats)
+        RawMflPlayerScore("17030", 23.0, true, 0),
+        RawMflPlayerScore("0515", 20.0, true, 0),
+        RawMflPlayerScore("15253", 14.0, true, 0),
+        RawMflPlayerScore("16593", 11.0, true, 0),
+        RawMflPlayerScore("17031", 17.0, true, 0),
+        RawMflPlayerScore("17070", 17.0, true, 0),
+        RawMflPlayerScore("15751", 26.0, true, 0),
+        RawMflPlayerScore("17599", 12.0, true, 0)
+      )
+    )
+    val snapIrStarter = BestBallAndPaceCalculator.buildLeagueSnapshot(
+      config = beerfestConfig,
+      week = 14,
+      franchisesMap = emptyMap(),
+      rawMatchups = listOf(RawMflMatchup(listOf(awayWithSynthesizedIrStarter, finishedHome145))),
+      playersDb = playersWithIr,
+      projections = projectionsWithZeroTe,
+      breakdowns = emptyMap(),
+      previousSnapshot = null,
+      nowMillis = 1_000L
+    )
+    val irStarterSide = snapIrStarter.matchups.single().mySide("0014")!!
+    assertEquals(0, irStarterSide.gameSecondsRemaining)
+    assertEquals("Synthesized IR starter with 0 proj & 0 stats must not prevent final 0% probability", 0.0f, irStarterSide.winProbability, 0.0f)
   }
 }
