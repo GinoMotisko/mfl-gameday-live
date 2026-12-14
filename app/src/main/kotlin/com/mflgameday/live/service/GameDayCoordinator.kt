@@ -1686,7 +1686,8 @@ class GameDayCoordinator(
             breakdowns = mergedBreakdowns,
             previousSnapshot = prevSnap,
             nowMillis = now,
-            ajaxPlayers = breakdownResult?.getOrNull()?.ajaxPlayers.orEmpty()
+            ajaxPlayers = breakdownResult?.getOrNull()?.ajaxPlayers.orEmpty(),
+            byeTeams = breakdownResult?.getOrNull()?.byeTeams.orEmpty()
           )
           updatedSnapshots[leagueCfg.leagueId] = snapshot
 

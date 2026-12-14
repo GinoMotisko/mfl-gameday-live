@@ -62,7 +62,8 @@ object BestBallAndPaceCalculator {
     breakdowns: Map<String, List<ScoringBreakdownLine>>,
     previousSnapshot: LeagueLiveSnapshot?,
     nowMillis: Long,
-    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap()
+    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+    byeTeams: Set<String> = emptySet()
   ): LeagueLiveSnapshot {
     val prevPlayerScores = HashMap<String, Double>()
     val prevFranchiseScores = HashMap<String, Double>()
@@ -97,7 +98,8 @@ object BestBallAndPaceCalculator {
         breakdowns = breakdowns,
         prevPlayerScores = prevPlayerScores,
         prevFranchiseScores = prevFranchiseScores,
-        ajaxPlayers = ajaxPlayers
+        ajaxPlayers = ajaxPlayers,
+        byeTeams = byeTeams
       )
       val homeSide = buildFranchiseSide(
         raw = homeRaw,
@@ -108,7 +110,8 @@ object BestBallAndPaceCalculator {
         breakdowns = breakdowns,
         prevPlayerScores = prevPlayerScores,
         prevFranchiseScores = prevFranchiseScores,
-        ajaxPlayers = ajaxPlayers
+        ajaxPlayers = ajaxPlayers,
+        byeTeams = byeTeams
       )
 
       val hasRosterPlayers = awaySide.starters.isNotEmpty() || awaySide.bench.isNotEmpty() ||
@@ -121,7 +124,8 @@ object BestBallAndPaceCalculator {
           home = homeSide,
           playersDb = playersDb,
           hasLeagueProjections = projections.isNotEmpty(),
-          ajaxPlayers = ajaxPlayers
+          ajaxPlayers = ajaxPlayers,
+          byeTeams = byeTeams
         )
         awaySide.copy(projectedScore = sim.awayProjectedScore, winProbability = sim.awayWinProb) to
           homeSide.copy(projectedScore = sim.homeProjectedScore, winProbability = sim.homeWinProb)
@@ -160,7 +164,8 @@ object BestBallAndPaceCalculator {
     breakdowns: Map<String, List<ScoringBreakdownLine>>,
     prevPlayerScores: Map<String, Double>,
     prevFranchiseScores: Map<String, Double>,
-    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap()
+    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+    byeTeams: Set<String> = emptySet()
   ): FranchiseMatchupSide {
     val fInfo = franchisesMap[raw.franchiseId]
     val fName = fInfo?.name ?: if (raw.franchiseId == "AVG") "League Average" else "Team ${raw.franchiseId}"
@@ -199,9 +204,22 @@ object BestBallAndPaceCalculator {
 
     var starters = mappedPlayers.filter { it.isStarter }.sortedWith(playerComparator(playersDb))
     var bench = mappedPlayers.filter { !it.isStarter }.sortedWith(playerComparator(playersDb))
-    val hasAnyStartedOrScored = mappedPlayers.any { abs(it.score) > 0.0001 || it.gameSecondsRemaining < 3600 }
+    val byeTeamsUpper = byeTeams.mapTo(HashSet()) { it.uppercase() }
+    val hasAnyStartedOrScored = mappedPlayers.any { p ->
+      val teamCode = (ajaxPlayers[p.playerId]?.nflTeam?.ifBlank { null }
+        ?: playersDb[p.playerId]?.team?.code)?.uppercase()
+      val isByeOrFa = teamCode == "FA" || teamCode == "FA*" || (teamCode != null && teamCode in byeTeamsUpper)
+      when {
+        abs(p.score) > 0.0001 -> true
+        p.breakdowns.isNotEmpty() -> true
+        isByeOrFa -> false
+        p.gameSecondsRemaining in 1..3599 -> true
+        p.gameSecondsRemaining <= 0 -> !hasLeagueProjections || p.preGameProjection > 0.05
+        else -> false
+      }
+    }
 
-    // In Best Ball leagues pre-kickoff (0-0, no games started yet) or before starter flags exist,
+    // In Best Ball leagues pre-kickoff (0-0, no games started yet, ignoring Bye/FA 0s) or before starter flags exist,
     // synthesize projected optimal starters respecting position limits instead of arbitrary playerId tie-breaks.
     if (config.isBestBall && mappedPlayers.isNotEmpty() && (starters.isEmpty() || !hasAnyStartedOrScored)) {
       val syntheticRaw = mappedPlayers.map { p ->
@@ -216,7 +234,8 @@ object BestBallAndPaceCalculator {
         players = syntheticRaw,
         config = config,
         playersDb = playersDb,
-        ajaxPlayers = ajaxPlayers
+        ajaxPlayers = ajaxPlayers,
+        byeTeams = byeTeamsUpper
       )
       starters = mappedPlayers.filter { it.playerId in starterIds }
         .map { it.copy(isStarter = true) }
@@ -569,6 +588,7 @@ object BestBallAndPaceCalculator {
     private val isSimActive: BooleanArray = BooleanArray(0),
     private val remMean: DoubleArray = DoubleArray(0),
     private val remSd: DoubleArray = DoubleArray(0),
+    private val maxLoss: DoubleArray = DoubleArray(0),
     private val isFaZero: BooleanArray = BooleanArray(0)
   ) {
     private val n = baseScores.size
@@ -581,7 +601,7 @@ object BestBallAndPaceCalculator {
       if (isSummaryOnly) {
         if (gameSecondsRemaining <= 0) return currentScore
         val sd = max(3.5, 7.5 * sqrt(gameSecondsRemaining / 3600.0))
-        return roundSimPrecision(max(currentScore, fallbackProjected + sd * rng.nextGaussian()), precision)
+        return roundSimPrecision(fallbackProjected + sd * rng.nextGaussian(), precision)
       }
       if (n == 0 || effectiveTarget <= 0) return currentScore
       if (gameSecondsRemaining <= 0) return currentScore
@@ -592,7 +612,10 @@ object BestBallAndPaceCalculator {
         simScores[i] = if (!isSimActive[i]) {
           baseScores[i]
         } else {
-          val added = max(0.0, remMean[i] + remSd[i] * rng.nextGaussian())
+          // Allow active players (especially sole required Def/QB slots) to lose points from
+          // points-allowed deductions or turnovers; position-legal selection below automatically
+          // swaps in any finished bench substitute when one exists.
+          val added = (remMean[i] + remSd[i] * rng.nextGaussian()).coerceAtLeast(-maxLoss[i])
           roundSimPrecision(baseScores[i] + added, precision)
         }
       }
@@ -673,7 +696,8 @@ object BestBallAndPaceCalculator {
     config: LeagueConfig,
     playersDb: Map<String, FantasyPlayer>,
     hasLeagueProjections: Boolean,
-    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap()
+    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+    byeTeams: Set<String> = emptySet()
   ): PreIndexedBestBallTeam {
     val allPlayers = side.starters + side.bench
     if (allPlayers.isEmpty()) {
@@ -688,11 +712,12 @@ object BestBallAndPaceCalculator {
       )
     }
 
+    val byeTeamsUpper = byeTeams.mapTo(HashSet()) { it.uppercase() }
     val teamAdjustment = side.score - side.starters.sumOf { it.score }
     val lockedRawPlayers = allPlayers
       .filter { it.gameSecondsRemaining <= 0 }
       .map { RawMflPlayerScore(it.playerId, it.score, it.isStarter, 0) }
-    val lockedIds = solveBestBallOptimalStarterIds(lockedRawPlayers, config, playersDb, ajaxPlayers)
+    val lockedIds = solveBestBallOptimalStarterIds(lockedRawPlayers, config, playersDb, ajaxPlayers, byeTeamsUpper)
     val lockedFloor = if (lockedIds.isEmpty() && allPlayers.any { it.gameSecondsRemaining > 0 }) {
       teamAdjustment
     } else {
@@ -727,6 +752,7 @@ object BestBallAndPaceCalculator {
     val isSimActive = BooleanArray(n)
     val remMean = DoubleArray(n)
     val remSd = DoubleArray(n)
+    val maxLoss = DoubleArray(n)
     val isFaZero = BooleanArray(n)
 
     for (i in 0 until n) {
@@ -741,15 +767,37 @@ object BestBallAndPaceCalculator {
       }
       val teamCode = (ajaxPlayers[p.playerId]?.nflTeam?.ifBlank { null }
         ?: playersDb[p.playerId]?.team?.code)?.uppercase()
-      isFaZero[i] = teamCode == "FA" || teamCode == "FA*"
+      isFaZero[i] = teamCode == "FA" || teamCode == "FA*" || (teamCode != null && teamCode in byeTeamsUpper && p.gameSecondsRemaining <= 0)
       baseScores[i] = p.score
       val active = isActiveContenderForBestBall(p, playersDb, hasLeagueProjections, ajaxPlayers) && (!hasLimits || pIdx >= 0)
       isSimActive[i] = active
       val remFrac = (p.gameSecondsRemaining.coerceIn(0, 3600) / 3600.0)
-      val remainingExpectation = max(0.0, p.livePaceProjection - p.score)
-      val fullGameEquiv = if (remFrac > 0.01) remainingExpectation / remFrac else p.preGameProjection
+      val cPos = if (hasLimits && pIdx >= 0) posKeys[pIdx] else playersDb[p.playerId]?.position.orEmpty()
+      val isDefenseUnit = playersDb[p.playerId]?.isDefensiveTeamUnit == true ||
+        cPos.equals("Def", ignoreCase = true) ||
+        cPos.equals("DST", ignoreCase = true)
+      val remainingExpectation = if (isDefenseUnit && p.gameSecondsRemaining in 1..3599 && p.preGameProjection > 0.05) {
+        // In-progress MFL defenses already include upfront Points-Allowed tier points in p.score:
+        // early shutout bonuses drift down, while already-surrendered PA tiers cannot be un-scored (only sacks/turnovers remain).
+        if (p.score >= p.preGameProjection) {
+          (p.preGameProjection - p.score) * remFrac * 0.5
+        } else {
+          3.2 * remFrac
+        }
+      } else {
+        max(0.0, p.livePaceProjection - p.score)
+      }
+      val fullGameEquiv = if (remFrac > 0.01) max(0.0, p.livePaceProjection - p.score) / remFrac else p.preGameProjection
+      val baseSd = if (isDefenseUnit) max(4.5, 0.65 * fullGameEquiv) else max(3.0, 0.62 * fullGameEquiv)
       remMean[i] = if (active) remainingExpectation else 0.0
-      remSd[i] = if (active) max(3.0, 0.62 * fullGameEquiv) * sqrt(remFrac) else 0.0
+      remSd[i] = if (active) baseSd * sqrt(remFrac) else 0.0
+      maxLoss[i] = if (!active) {
+        0.0
+      } else if (isDefenseUnit) {
+        max(4.0, 14.0 * remFrac)
+      } else {
+        max(2.0, 4.5 * sqrt(remFrac))
+      }
     }
 
     var effectiveTarget = maxSlots
@@ -788,6 +836,7 @@ object BestBallAndPaceCalculator {
       isSimActive = isSimActive,
       remMean = remMean,
       remSd = remSd,
+      maxLoss = maxLoss,
       isFaZero = isFaZero
     )
   }
@@ -823,7 +872,8 @@ object BestBallAndPaceCalculator {
     home: FranchiseMatchupSide,
     playersDb: Map<String, FantasyPlayer>,
     hasLeagueProjections: Boolean,
-    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap()
+    ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+    byeTeams: Set<String> = emptySet()
   ): BestBallMatchupSimResult {
     if (away.gameSecondsRemaining <= 0 && home.gameSecondsRemaining <= 0) {
       val (pAway, pHome) = when {
@@ -839,8 +889,8 @@ object BestBallAndPaceCalculator {
       )
     }
 
-    val awaySim = buildPreIndexedBestBallTeam(away, config, playersDb, hasLeagueProjections, ajaxPlayers)
-    val homeSim = buildPreIndexedBestBallTeam(home, config, playersDb, hasLeagueProjections, ajaxPlayers)
+    val awaySim = buildPreIndexedBestBallTeam(away, config, playersDb, hasLeagueProjections, ajaxPlayers, byeTeams)
+    val homeSim = buildPreIndexedBestBallTeam(home, config, playersDb, hasLeagueProjections, ajaxPlayers, byeTeams)
     val rng = SplitMix64Gaussian(computeDeterministicBestBallSeed(config, week, away, home))
     val trials = 400
     var awayTotalSum = 0.0
@@ -859,8 +909,16 @@ object BestBallAndPaceCalculator {
       }
     }
 
-    val awayProj = max(away.score, awayTotalSum / trials.toDouble())
-    val homeProj = max(home.score, homeTotalSum / trials.toDouble())
+    val awayProj = if (awaySim.hasFullLockedLineup) {
+      max(awaySim.lockedFloor, awayTotalSum / trials.toDouble())
+    } else {
+      awayTotalSum / trials.toDouble()
+    }
+    val homeProj = if (homeSim.hasFullLockedLineup) {
+      max(homeSim.lockedFloor, homeTotalSum / trials.toDouble())
+    } else {
+      homeTotalSum / trials.toDouble()
+    }
 
     val awayHasUpside = away.gameSecondsRemaining > 0
     val homeHasUpside = home.gameSecondsRemaining > 0

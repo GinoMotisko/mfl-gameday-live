@@ -623,4 +623,136 @@ class BestBallWinProbabilityTest {
     assertTrue("Pre-kickoff 0-0 starters must not be spammed with BUBBLE warnings before any snap is played", shortBus.starters.none { it.isOptimalBubble })
     assertEquals("Pre-kickoff progress line must sum 15 roster contenders without (+6 chase) double-count", "0 live · 15 yet · 0 set", formatMatchupSideProgressLine(shortBus, isBestBall = true))
   }
+
+  @Test
+  fun preKickoffRosterWithByeWeekPlayerAtZeroSeconds_stillSynthesizesProjectedOptimalStartersWithoutBubbleSpam() {
+    // Before TNF kickoff, reconcileLiveMatchups sets rem=0 on Bye-week players (e.g. Bills 0501 on BUF bye).
+    // That Bye player's rem=0 must NOT trick buildFranchiseSide into thinking the slate has begun!
+    val preKickoffWithBye = buildBeerfestWeek14RawMatchup().franchises.first().let { sb ->
+      sb.copy(
+        score = 0.0,
+        playersCurrentlyPlaying = 0,
+        playersYetToPlay = 9,
+        gameSecondsRemaining = 8 * 3600,
+        players = sb.players.mapIndexed { idx, p ->
+          val isByePlayer = p.playerId == "0501" // BUF on Bye -> rem = 0
+          p.copy(
+            score = 0.0,
+            isStarter = idx < 9,
+            gameSecondsRemaining = if (isByePlayer) 0 else 3600
+          )
+        }
+      )
+    }
+    val preKickoffOpponent = buildBeerfestWeek14RawMatchup().franchises[1].let { bp ->
+      bp.copy(
+        score = 0.0,
+        playersCurrentlyPlaying = 0,
+        playersYetToPlay = 9,
+        gameSecondsRemaining = 9 * 3600,
+        players = bp.players.mapIndexed { idx, p ->
+          p.copy(score = 0.0, isStarter = idx < 9, gameSecondsRemaining = 3600)
+        }
+      )
+    }
+    val projectionsWithByeZero = beerfestProjections + ("0501" to 0.0)
+
+    val snap = BestBallAndPaceCalculator.buildLeagueSnapshot(
+      config = beerfestConfig,
+      week = 14,
+      franchisesMap = emptyMap(),
+      rawMatchups = listOf(RawMflMatchup(listOf(preKickoffWithBye, preKickoffOpponent))),
+      playersDb = beerfestPlayersDb,
+      projections = projectionsWithByeZero,
+      breakdowns = emptyMap(),
+      previousSnapshot = null,
+      nowMillis = 1_000L,
+      byeTeams = setOf("BUF")
+    )
+    val shortBus = snap.matchups.single().mySide("0014")!!
+    val starterIds = shortBus.starters.map { it.playerId }.toSet()
+    assertTrue("Top projected WR Drake London (15751) must still be synthesized into pre-kickoff starters when roster has a Bye player", "15751" in starterIds)
+    assertFalse("Bye-week 0-pt player (0501) must not be placed in pre-kickoff starters", "0501" in starterIds)
+    assertTrue("Pre-kickoff starters must still suppress premature BUBBLE tags when roster has a Bye player", shortBus.starters.none { it.isOptimalBubble })
+  }
+
+  @Test
+  fun soleActiveDefenseLeadingFinishedOpponentByOnePoint_canLosePointsInDrawsUnlessProtectedByFinishedSubstitute() {
+    // Away (0014) leads 145 to 144 against completely finished Home (0003 = 144 Final),
+    // with 8 Final starters summing to 139 + ONLY ONE Defense (0515) active in Q2 at 6.0 pts (rem=2400, proj=5.0).
+    // Because points-allowed deductions can drop 0515 from 6.0 to <= 4.0, Away must NOT receive 99% win probability!
+    val unprotectedAway = RawMflFranchiseLive(
+      franchiseId = "0014",
+      score = 145.0,
+      isHome = false,
+      playersCurrentlyPlaying = 1,
+      playersYetToPlay = 0,
+      gameSecondsRemaining = 2400,
+      players = listOf(
+        RawMflPlayerScore("15889", 5.0, true, 0),
+        RawMflPlayerScore("17030", 23.0, true, 0),
+        RawMflPlayerScore("15253", 14.0, true, 0),
+        RawMflPlayerScore("16593", 11.0, true, 0),
+        RawMflPlayerScore("17031", 17.0, true, 0),
+        RawMflPlayerScore("17070", 17.0, true, 0),
+        RawMflPlayerScore("15751", 26.0, true, 0),
+        RawMflPlayerScore("17599", 26.0, true, 0), // 8 Final non-Def starters = 139.0
+        RawMflPlayerScore("0515", 6.0, true, 2400)  // Sole Defense still playing -> total 145.0
+      )
+    )
+    val finishedHome = RawMflFranchiseLive(
+      franchiseId = "0003",
+      score = 144.0,
+      isHome = true,
+      playersCurrentlyPlaying = 0,
+      playersYetToPlay = 0,
+      gameSecondsRemaining = 0,
+      players = listOf(
+        RawMflPlayerScore("13592", 30.0, true, 0),
+        RawMflPlayerScore("16582", 20.0, true, 0),
+        RawMflPlayerScore("13130", 12.0, true, 0),
+        RawMflPlayerScore("12626", 8.0, true, 0),
+        RawMflPlayerScore("16615", 13.0, true, 0),
+        RawMflPlayerScore("15284", 9.0, true, 0),
+        RawMflPlayerScore("11244", 24.0, true, 0),
+        RawMflPlayerScore("13299", 11.0, true, 0),
+        RawMflPlayerScore("0506", 17.0, true, 0) // 9 Final starters = 144.0
+      )
+    )
+
+    val snapUnprotected = BestBallAndPaceCalculator.buildLeagueSnapshot(
+      config = beerfestConfig,
+      week = 14,
+      franchisesMap = emptyMap(),
+      rawMatchups = listOf(RawMflMatchup(listOf(unprotectedAway, finishedHome))),
+      playersDb = beerfestPlayersDb,
+      projections = beerfestProjections,
+      breakdowns = emptyMap(),
+      previousSnapshot = null,
+      nowMillis = 1_000L
+    )
+    val awayUnprotectedWin = snapUnprotected.matchups.single().mySide("0014")!!.winProbability
+    assertTrue(
+      "1-pt lead with sole live Defense must reflect downside loss risk (< 92%), not 99%: got $awayUnprotectedWin",
+      awayUnprotectedWin < 0.92f
+    )
+
+    // Conversely, if Away ALSO has a finished substitute Defense (0501) on the bench at 6.0 Final,
+    // Best Ball lineup selection swaps in 0501 whenever 0515 drops, locking 145 > 144 -> 100% Win!
+    val protectedAway = unprotectedAway.copy(
+      players = unprotectedAway.players + RawMflPlayerScore("0501", 6.0, false, 0)
+    )
+    val snapProtected = BestBallAndPaceCalculator.buildLeagueSnapshot(
+      config = beerfestConfig,
+      week = 14,
+      franchisesMap = emptyMap(),
+      rawMatchups = listOf(RawMflMatchup(listOf(protectedAway, finishedHome))),
+      playersDb = beerfestPlayersDb,
+      projections = beerfestProjections,
+      breakdowns = emptyMap(),
+      previousSnapshot = null,
+      nowMillis = 1_000L
+    )
+    assertEquals(1.0f, snapProtected.matchups.single().mySide("0014")!!.winProbability, 0.0f)
+  }
 }

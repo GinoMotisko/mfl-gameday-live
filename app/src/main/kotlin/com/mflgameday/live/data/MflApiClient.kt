@@ -108,7 +108,8 @@ data class ScoringBreakdownFetchResult(
   val hasIncompleteBenchHydration: Boolean = false,
   val reconciledMatchups: List<RawMflMatchup> = emptyList(),
   val effectiveConfig: LeagueConfig? = null,
-  val ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap()
+  val ajaxPlayers: Map<String, MflAjaxPlayerMeta> = emptyMap(),
+  val byeTeams: Set<String> = emptySet()
 )
 
 /**
@@ -639,7 +640,8 @@ class MflApiClient(
       hasIncompleteBenchHydration = hydrationIncomplete,
       reconciledMatchups = reconciled.matchups,
       effectiveConfig = reconciled.effectiveConfig,
-      ajaxPlayers = reconciled.ajaxPlayers
+      ajaxPlayers = reconciled.ajaxPlayers,
+      byeTeams = reconciled.byeTeams
     )
   }
 
