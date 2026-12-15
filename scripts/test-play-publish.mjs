@@ -31,8 +31,10 @@ import { assertNoSubmissionPackPhone } from './check-release-invariants.mjs';
 import {
   DEFAULT_RELEASE_STAGE_DIR,
   assertNonOneDriveBinaryTarget,
+  parseSemverTuple,
   pruneStagedReleaseVersions,
-  runStageReleaseCli
+  runStageReleaseCli,
+  stageReleaseArtifacts
 } from './stage-release.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -559,6 +561,19 @@ async function runTests() {
     assertNonOneDriveBinaryTarget(DEFAULT_RELEASE_STAGE_DIR, {
       OneDrive: 'C:\\Users\\motis\\OneDrive'
     })
+  );
+
+  // Verify strict X.Y.Z release version enforcement (rejects suffixed prerelease tags so rotation never leaks)
+  assert.deepEqual(parseSemverTuple('v1.3.10'), [1, 3, 10]);
+  assert.equal(parseSemverTuple('1.3.11-rc.1'), null);
+  assert.throws(
+    () =>
+      stageReleaseArtifacts({
+        outDir: path.join(os.tmpdir(), 'gameday-semver-check'),
+        version: '1.3.11-rc.1',
+        env: { OneDrive: 'C:\\Users\\motis\\OneDrive' }
+      }),
+    /Invalid release semantic version/
   );
 
   // Verify runStageReleaseCli --check-only mode performs zero writes & blocks OneDrive

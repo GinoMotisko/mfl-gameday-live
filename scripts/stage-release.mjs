@@ -168,7 +168,7 @@ export function verifyJarSigningCertSha256(artifactPath, expectedSha256 = EXPECT
 
 export function parseSemverTuple(verStr) {
   const clean = String(verStr).trim().replace(/^v/i, '');
-  const m = clean.match(/^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/);
+  const m = clean.match(/^(\d+)\.(\d+)\.(\d+)$/);
   if (!m) return null;
   return [Number(m[1]), Number(m[2]), Number(m[3])];
 }
