@@ -28,6 +28,12 @@ import {
   withPlayAppEdit
 } from './play-publish.mjs';
 import { assertNoSubmissionPackPhone } from './check-release-invariants.mjs';
+import {
+  DEFAULT_RELEASE_STAGE_DIR,
+  assertNonOneDriveBinaryTarget,
+  pruneStagedReleaseVersions,
+  runStageReleaseCli
+} from './stage-release.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -529,7 +535,80 @@ async function runTests() {
     }
   }
 
-  console.log('[test-play-publish] ALL 7 SECURITY, TRACK-ROLLOUT & BUNDLE GATE TESTS PASSED');
+  // 8. OneDrive Binary-Block Guardrail & Keep-Latest-2 Release Staging Rotation
+  assert.throws(
+    () =>
+      assertNonOneDriveBinaryTarget('C:/Users/motis/OneDrive/__block_test/mapping-test.txt', {
+        OneDrive: 'C:\\Users\\motis\\OneDrive'
+      }),
+    /FATAL ONEDRIVE BLOCK/
+  );
+  assert.throws(
+    () =>
+      assertNonOneDriveBinaryTarget('/tmp/custom-consumer-sync/GameDay-Live-PlayStore-v1.3.10.aab', {
+        OneDriveConsumer: '/tmp/custom-consumer-sync'
+      }),
+    /FATAL ONEDRIVE BLOCK/
+  );
+  assert.throws(
+    () =>
+      assertNonOneDriveBinaryTarget('/tmp/OneDrivePersonal/GameDay-Live-PlayStore-v1.3.10.aab', {}),
+    /FATAL ONEDRIVE BLOCK/
+  );
+  assert.doesNotThrow(() =>
+    assertNonOneDriveBinaryTarget(DEFAULT_RELEASE_STAGE_DIR, {
+      OneDrive: 'C:\\Users\\motis\\OneDrive'
+    })
+  );
+
+  // Verify runStageReleaseCli --check-only mode performs zero writes & blocks OneDrive
+  const checkOnlyRes = runStageReleaseCli(
+    { target: path.join(os.tmpdir(), 'gameday-probe', 'mapping-test.txt'), 'check-only': true },
+    { OneDrive: 'C:\\Users\\motis\\OneDrive' }
+  );
+  assert.equal(checkOnlyRes.ok, true);
+  assert.throws(
+    () =>
+      runStageReleaseCli(
+        { target: 'C:/Users/motis/OneDrive/__block_test/mapping-test.txt', 'check-only': true },
+        { OneDrive: 'C:\\Users\\motis\\OneDrive' }
+      ),
+    /FATAL ONEDRIVE BLOCK/
+  );
+
+  const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), 'gameday-stage-test-'));
+  try {
+    // Verify dangling symlink pointing into OneDrive is caught via lstatSync + readlinkSync
+    let createdDanglingLink = false;
+    const danglingLink = path.join(tmpStage, 'sneaky-link.aab');
+    try {
+      fs.symlinkSync('C:/Users/motis/OneDrive/__nonexistent_sub/sneaky.aab', danglingLink);
+      createdDanglingLink = true;
+    } catch {
+      // Windows Developer Mode disabled without SeCreateSymbolicLinkPrivilege
+    }
+    if (createdDanglingLink) {
+      assert.throws(
+        () => assertNonOneDriveBinaryTarget(danglingLink, { OneDrive: 'C:\\Users\\motis\\OneDrive' }),
+        /FATAL ONEDRIVE BLOCK/
+      );
+      fs.unlinkSync(danglingLink);
+    }
+    for (const v of ['1.3.8', '1.3.9', '1.3.10']) {
+      fs.writeFileSync(path.join(tmpStage, `GameDay-Live-PlayStore-v${v}.aab`), 'aab');
+      fs.writeFileSync(path.join(tmpStage, `mapping-playStoreRelease-v${v}.txt`), 'map');
+    }
+    const rot = pruneStagedReleaseVersions(tmpStage, 2, { OneDrive: 'C:\\Users\\motis\\OneDrive' });
+    assert.deepEqual(rot.keptVersions, ['1.3.10', '1.3.9']);
+    assert.equal(rot.prunedFiles.length, 2);
+    assert.equal(fs.existsSync(path.join(tmpStage, 'GameDay-Live-PlayStore-v1.3.8.aab')), false);
+    assert.equal(fs.existsSync(path.join(tmpStage, 'mapping-playStoreRelease-v1.3.8.txt')), false);
+    assert.equal(fs.existsSync(path.join(tmpStage, 'GameDay-Live-PlayStore-v1.3.10.aab')), true);
+  } finally {
+    fs.rmSync(tmpStage, { recursive: true, force: true });
+  }
+
+  console.log('[test-play-publish] ALL 8 SECURITY, ONEDRIVE-BLOCK, TRACK-ROLLOUT & BUNDLE GATE TESTS PASSED');
 }
 
 runTests().catch((err) => {

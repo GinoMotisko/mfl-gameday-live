@@ -7,7 +7,7 @@ Every field below is audited against Google Play's 2026 Impersonation/IP, Metada
 
 ## 1. Upload Bundle & Graphics Inventory (`24-bit RGB` Verified)
 
-All uploadable artifacts are staged in both `dist/play-store-kit/` and `OneDrive/Motisko Ventures LLC/Google-Play-Console-Kit/2-App-Bundle-And-Store-Graphics/`:
+Binary build artifacts (`.aab`, `mapping-*.txt`, Direct `.apk` + `.sha256`) stage **exclusively outside OneDrive** in `C:/Users/motis/.gemini/antigravity/releases/mfl-gameday-live/` via `node scripts/stage-release.mjs` (automatic keep-latest-2 rotation; never written to OneDrive), while lightweight `24-bit RGB` store graphics, FGS demo video, Data Safety CSV, and this pack live in `dist/play-store-kit/` and `C:/Users/motis/OneDrive/Motisko Ventures LLC/Google-Play-Console-Kit/2-App-Bundle-And-Store-Graphics/`:
 
 1. **Signed Android App Bundle (`.aab`)**: `GameDay-Live-PlayStore-v1.3.10.aab`
    - `applicationId`: `com.motiskoventures.gameday`
@@ -125,7 +125,7 @@ All uploadable artifacts are staged in both `dist/play-store-kit/` and `OneDrive
 Because **Motisko Ventures LLC** is a verified **Organization** account (`7669036577809025288`), releases ship directly through Google's `androidpublisher v3` API with **zero 14-day / 12-tester hold**:
 
 1. **Automated Production Rollout (Current Live Build: `v1.3.10` / `versionCode = 20`)**:
-   - Validate and publish the signed bundle + embedded R8 `proguard.map` from Section 1 (`GameDay-Live-PlayStore-v1.3.10.aab` + `mapping-playStoreRelease-v1.3.10.txt`, or the current release's matching Section 1 artifacts):
+   - Validate and publish the signed bundle + embedded R8 `proguard.map` from Section 1 (`GameDay-Live-PlayStore-v1.3.10.aab` + `mapping-playStoreRelease-v1.3.10.txt` staged in `C:/Users/motis/.gemini/antigravity/releases/mfl-gameday-live/` via `node scripts/stage-release.mjs`):
      `node scripts/play-publish.mjs upload-release --track=production --aab=app/build/outputs/bundle/playStoreRelease/app-playStore-release.aab --update-priority=3 --notes="..."`
    - Verify active track status and live endpoints:
      `node scripts/play-publish.mjs smoke --version=v1.3.10 --version-code=20`
