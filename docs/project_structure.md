@@ -100,6 +100,7 @@ MFL-GameDay-Android-app/
 │   ├── verify.cmd                       # Single Windows verification entrypoint (+ Play API & release invariant gates)
 │   ├── verify.sh                        # Single Linux/macOS/CI verification entrypoint (parity with verify.cmd)
 │   ├── check-release-invariants.mjs     # Zero-dep CI gate: version/doc lockstep, Play manifest stripping, SHA-pinned CI & AAB/APK checks
+│   ├── stage-release.mjs                # Non-OneDrive binary staging (.gemini/antigravity/releases/mfl-gameday-live, keep-latest-2 & OneDrive write-block)
 │   ├── play-publish.mjs                 # Zero-dependency Google Play API v3 + Reporting + Crashlytics/GA4 Telemetry CLI (1Password + DPAPI)
 │   ├── test-play-publish.mjs            # Automated unit tests for 24-bit RGB, AAB SHA-256, review-queue lockout & AppEdit gates
 │   ├── build-play-store-assets.mjs      # Repeatable 24-bit RGB Play Store graphic & screenshot compositor

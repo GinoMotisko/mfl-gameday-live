@@ -1738,6 +1738,16 @@ async function main() {
     case 'sync-listing':
       await cmdSyncListing(flags);
       break;
+    case 'stage-release': {
+      const { runStageReleaseCli } = await import('./stage-release.mjs');
+      try {
+        console.log(JSON.stringify(runStageReleaseCli(flags, process.env), null, 2));
+      } catch (err) {
+        err.exitCode = 2;
+        throw err;
+      }
+      break;
+    }
     default:
       console.log(`Usage: node scripts/play-publish.mjs <command> [flags]
 Commands:
@@ -1752,13 +1762,14 @@ Commands:
   set-rollout --track=production --version-code=<N> --rollout=1.0  Expand or complete a staged rollout
   halt-release --track=production --version-code=<N>  Emergency halt for staged ('inProgress') rollout
   sync-graphics [--dir=<path>]              Validate 24-bit RGB PNGs & sync store graphics (--dry-run)
-  sync-listing [--title] [--short] [--full-file]  Sync en-US store copy (--dry-run)`);
+  sync-listing [--title] [--short] [--full-file]  Sync en-US store copy (--dry-run)
+  stage-release [--out-dir=<path>] [--keep=2]     Stage signed binaries outside OneDrive (keep-latest-2)`);
   }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => {
     console.error(`[play-publish ERROR] ${err.message}`);
-    process.exitCode = 1;
+    process.exitCode = Number.isInteger(err.exitCode) ? err.exitCode : 1;
   });
 }

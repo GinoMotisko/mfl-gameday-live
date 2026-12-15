@@ -48,6 +48,24 @@ export function runReleaseInvariants() {
   }
   assertNoSubmissionPackPhone(pack);
 
+  // 1b. Non-OneDrive Binary Staging Invariant (never stage .aab / .apk / mapping-*.txt into OneDrive)
+  const agentsMd = read('AGENTS.md');
+  for (const [docLabel, docText] of [
+    ['AGENTS.md', agentsMd],
+    ['docs/PLAY_STORE_SUBMISSION_PACK.md', pack],
+  ]) {
+    assert(
+      docText.includes('.gemini/antigravity/releases/mfl-gameday-live'),
+      `${docLabel} must reference local non-OneDrive release binary staging path (.gemini/antigravity/releases/mfl-gameday-live)`
+    );
+    assert(
+      !/OneDrive[\\/][^`"\s]*(?:\.aab|mapping-playStoreRelease)/i.test(docText) &&
+        !/stage\s+the\s+matching[^\n]*(?:\.aab|mapping-playStoreRelease)[^\n]*into[^\n]*OneDrive/i.test(docText) &&
+        !/All uploadable artifacts are staged in[^\n]*OneDrive/i.test(docText),
+      `${docLabel} must NEVER instruct staging .aab or mapping-playStoreRelease-*.txt binaries into OneDrive`
+    );
+  }
+
   // 2. Privacy, Foreground Service & Google Play Manifest Invariants
   const mainManifest = read('app/src/main/AndroidManifest.xml');
   assert(mainManifest.includes('android:allowBackup="false"'), 'Main manifest must set android:allowBackup="false"');
